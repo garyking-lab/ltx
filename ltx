@@ -15,7 +15,9 @@
 #     nothing else (so the message can't scroll away). Fix it and re-run `ltx`;
 #   * hides the normal flood of compiler chatter and instead prints a tidy
 #     SUMMARY of the warnings that matter (undefined \ref / \cite, multiply
-#     defined labels, bibliography problems) for you to act on.
+#     defined labels, bibliography problems) for you to act on;
+#   * on macOS, opens the resulting PDF in Skim when the build succeeds (or
+#     reloads it there if Skim already has that file open).
 #
 # Usage:
 #   ltx file                 # file.tex  (the .tex is optional). This ALSO builds
@@ -144,19 +146,22 @@ fi
 LM_COMMON=(-pdf "-pdflatex=$PDFLATEX")
 
 compile_one() { # compile_one <base> [force]  -> returns latexmk exit status
-  local b="$1" force="${2:-0}" rc
+  local b="$1" force="${2:-0}" rc=0 out
   if [ ! -f "$b.tex" ]; then
     echo "${R}$PROG: $b.tex not found${X}" >&2
     return 2
   fi
   local opts=("${LM_COMMON[@]}")
-  [ "$force" -eq 1 ] && opts+=(-g)   # force reprocessing (for cross-doc passes)
-  [ "$VERBOSE" -eq 0 ] && printf "%s\n" "${D}→ compiling $b.tex${X}"
+  [ "$force" -eq 1 ] && opts+=(-g)
   if [ "$VERBOSE" -eq 1 ]; then
     latexmk "${opts[@]}" "$b"; rc=$?
   else
     # Suppress latexmk's own chatter; everything we need is in the .log.
-    latexmk "${opts[@]}" "$b" >/dev/null 2>&1; rc=$?
+    out=$(latexmk "${opts[@]}" "$b" 2>&1) || rc=$?
+    # Only announce when latexmk actually ran something (not "Nothing to do for").
+    if ! echo "$out" | grep -q "Latexmk: Nothing to do for"; then
+      printf "%s\n" "${D}→ compiling $b.tex${X}"
+    fi
   fi
   return $rc
 }
@@ -168,6 +173,33 @@ fingerprint() {
     [ -f "$b.aux" ] && md5 -q "$b.aux" 2>/dev/null
     [ -f "$b.bcf" ] && md5 -q "$b.bcf" 2>/dev/null
   done | md5 -q 2>/dev/null
+}
+
+# \externaldocument{...} partners named in a document's .tex (unqualified basenames).
+xr_partners_of() {
+  local b="$1"
+  [ -f "$b.tex" ] || return 0
+  grep -vE '^[[:space:]]*%' "$b.tex" 2>/dev/null \
+    | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+    | sed -E 's/.*\{([^}]*)\}/\1/'
+}
+
+# True when this document must be rebuilt to pick up a partner's .aux and latexmk
+# will not do it automatically.  Once xr has loaded a partner .aux, latexmk records
+# it in the .fls file and handles later updates; until then (typical on a cold
+# build) we need one forced pass.
+needs_xr_catchup() {
+  local b="$1" ext eaux pdf="$b.pdf" fls="$b.fls"
+  [ -f "$pdf" ] || return 0
+  while IFS= read -r ext; do
+    ext="${ext%.tex}"; eaux="$ext.aux"
+    [ -f "$eaux" ] || continue
+    if [ -f "$fls" ] && grep -qF "$eaux" "$fls" 2>/dev/null; then
+      continue   # latexmk already tracks this partner .aux
+    fi
+    [ "$eaux" -nt "$pdf" ] && return 0
+  done < <(xr_partners_of "$b")
+  return 1
 }
 
 # ---- report a build error and bail out ----
@@ -200,28 +232,29 @@ report_error() {
 # ---- compile ----
 if [ ${#ALLDOCS[@]} -eq 1 ]; then
   # Single document: latexmk already does the minimum number of runs internally.
-  if ! compile_one "${ALLDOCS[0]}" 0; then report_error "${ALLDOCS[0]}"; exit 1; fi
+  if ! compile_one "${ALLDOCS[0]}"; then report_error "${ALLDOCS[0]}"; exit 1; fi
 else
   # Multiple documents with xr cross-references.
-  # Pass 1 (normal): compile each so every .aux/.bcf exists. On this pass a
-  # document cannot see another's .aux yet, so cross-document \ref/\cite are
-  # still unresolved here — that's expected.
-  for b in "${ALLDOCS[@]}"; do
-    if ! compile_one "$b" 0; then report_error "$b"; exit 1; fi
-  done
-  # Forced passes: now that every .aux exists, recompile so each document reads
-  # the others' references. Repeat only until the .aux files stop changing, so we
-  # do no more passes than necessary.
+  # Compile each document in turn; latexmk tracks partner .aux files (via .fls)
+  # and only rebuilds when needed. Repeat until the combined .aux/.bcf fingerprint
+  # stops changing — no blanket latexmk -g, so editing rd.tex does not force a
+  # full rebuild of an unchanged rd-supp.tex once cross-refs have stabilized.
   prev=$(fingerprint); iter=0; converged=0
-  while :; do
+  while [ "$iter" -lt 6 ]; do
     iter=$((iter + 1))
     for b in "${ALLDOCS[@]}"; do
-      if ! compile_one "$b" 1; then report_error "$b"; exit 1; fi
+      if ! compile_one "$b"; then report_error "$b"; exit 1; fi
+    done
+    # xr catch-up: one forced pass when a partner .aux exists but is not yet in
+    # this document's .fls (cold build); latexmk tracks the partner afterward.
+    for b in "${ALLDOCS[@]}"; do
+      if needs_xr_catchup "$b"; then
+        if ! compile_one "$b" 1; then report_error "$b"; exit 1; fi
+      fi
     done
     fp=$(fingerprint)
     if [ "$fp" = "$prev" ]; then converged=1; break; fi
     prev="$fp"
-    if [ "$iter" -ge 6 ]; then break; fi
   done
   [ "$converged" -eq 0 ] && echo "${Y}Note: cross-references did not fully stabilize after several passes.${X}"
 fi
@@ -229,6 +262,24 @@ fi
 # ============================ WARNING SUMMARY ============================
 field() { # field <line> <sed-expr>
   printf '%s' "$1" | sed -nE "$2"
+}
+
+_biblabels_from_aux() { # _biblabels_from_aux <file.aux>  -> prints cite keys
+  local f="$1"
+  [ -f "$f" ] || return 0
+  grep -hoE '\\bibcite\{[^}]+\}' "$f" 2>/dev/null \
+    | sed -E 's/\\bibcite\{([^}]+)\}.*/\1/'
+  grep -hoE '\\abx@aux@cite\{[^}]+\}\{[^}]+\}' "$f" 2>/dev/null \
+    | sed -E 's/\\abx@aux@cite\{[^}]+\}\{([^}]+)\}.*/\1/'
+}
+
+# Open PDF in Skim, or reload it if already open there (macOS only).
+skim_view_pdf() {
+  local pdf="$1"
+  local displayline="/Applications/Skim.app/Contents/SharedSupport/displayline"
+  [ -f "$pdf" ] && [ -x "$displayline" ] || return 0
+  pdf=$(cd "$(dirname "$pdf")" && pwd)/$(basename "$pdf")
+  "$displayline" -r 1 "$pdf" 2>/dev/null
 }
 
 UNDEF_REF=(); UNDEF_CITE=(); MULTI=(); BIB=(); PKG=(); BOXES=0
@@ -255,12 +306,35 @@ for b in "${ALLDOCS[@]}"; do
     UNDEF_CITE+=("$b.tex: \`$lbl'${ln:+  (line $ln)}")
   done < <(grep -hE "LaTeX Warning: Citation" "$log" 2>/dev/null | grep -i "undefined")
 
-  # multiply defined labels
+  # multiply defined labels — but skip bibliography citation anchors (\bibcite{key}
+  # labels from natbib/bibtex, or biblatex equivalents). With \externaldocument
+  # (xr) and a shared .bib, the same cite key appears in both documents' .aux
+  # files and LaTeX warns "Label `key' multiply defined" even though no \label
+  # in the source is duplicated. Those are harmless; only report real \label clashes.
+  biblabels=()
+  aux="$b.aux"
+  if [ -f "$aux" ]; then
+    while IFS= read -r bk; do
+      [ -n "$bk" ] && biblabels+=("$bk")
+    done < <(_biblabels_from_aux "$aux")
+  fi
+  # xr partners can inject the same \bibcite labels into this document.
+  if [ -f "$b.tex" ]; then
+    while IFS= read -r ext; do
+      ext="${ext%.tex}"; eaux="$ext.aux"
+      while IFS= read -r bk; do
+        [ -n "$bk" ] && biblabels+=("$bk")
+      done < <(_biblabels_from_aux "$eaux")
+    done < <(grep -vE '^[[:space:]]*%' "$b.tex" 2>/dev/null \
+             | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+             | sed -E 's/.*\{([^}]*)\}/\1/')
+  fi
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     lbl=$(printf '%s' "$line" | sed -E "s/.*[\`']([^']*)'.*/\1/")
+    contains "$lbl" "${biblabels[@]}" && continue
     MULTI+=("$b.tex: \`$lbl'")
-  done < <(grep -hE "LaTeX Warning: .*multiply defined" "$log" 2>/dev/null)
+  done < <(grep -hE "LaTeX Warning: Label .* multiply defined" "$log" 2>/dev/null)
 
   # important package warnings (bibliography engines), excluding "rerun" hints
   while IFS= read -r line; do
@@ -359,4 +433,10 @@ for b in "${ALLDOCS[@]}"; do
   [ -f "$b.pdf" ] && echo "${G}✓ $b.pdf${X}"
 done
 echo "${B}==================================================${X}"
+
+# View the PDF(s) the user asked for (not auto-discovered xr partners).
+for b in "${DOCS[@]}"; do
+  skim_view_pdf "${b%.tex}.pdf"
+done
+
 exit 0

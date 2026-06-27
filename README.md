@@ -18,8 +18,20 @@ summarizes the warnings that actually matter. It wraps
 - **Stops at the first real error.** Shows you that error and nothing else, so the
   message can't scroll away. Fix it and re-run — `latexmk` resumes.
 - **Curated warning summary.** Hides the usual compiler chatter and prints the
-  warnings worth acting on: undefined `\ref`/`\cite`, multiply-defined labels, and
-  bibliography problems (each tagged with the `.bib` file the entry lives in).
+  warnings worth acting on: undefined `\ref`/`\cite`, multiply-defined labels
+  (ignoring harmless xr/bibliography anchor collisions), and bibliography
+  problems (each tagged with the `.bib` file the entry lives in).
+- **Incremental xr builds.** Cross-document partners rebuild only when latexmk
+  detects a change — not a forced full rebuild every time.
+- **Skim integration (macOS).** On success, opens the PDF you asked for in Skim,
+  or reloads it if already open.
+
+### Requirements
+
+- A TeX distribution providing `latexmk`, `pdflatex`, and `biber`/`bibtex`
+  (e.g. MacTeX / TeX Live; the script adds `/Library/TeX/texbin` to `PATH`).
+- `perl` (ships with macOS) — used to locate offending `.bib` entries.
+- [Skim](https://skim-app.sourceforge.io/) (optional, macOS) — for automatic PDF viewing after a successful build.
 
 ### Usage
 
@@ -31,12 +43,6 @@ ltx -c file     # clean aux/log files (keep the PDF), then stop
 ltx -C file     # clean everything including the PDF, then stop
 ltx -h          # help
 ```
-
-### Requirements
-
-- A TeX distribution providing `latexmk`, `pdflatex`, and `biber`/`bibtex`
-  (e.g. MacTeX / TeX Live; the script adds `/Library/TeX/texbin` to `PATH`).
-- `perl` (ships with macOS) — used to locate offending `.bib` entries.
 
 ### Install
 
