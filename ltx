@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+#
+# ltx — smart LaTeX build wrapper around latexmk.
+#
+# Does, in one command:
+#   * the MINIMUM number of pdflatex runs (latexmk figures this out), so no
+#     wasted compiles and no guessing how many times to run;
+#   * runs biber OR bibtex automatically, only when actually needed;
+#   * handles `xr` cross-document references (\externaldocument): it finds the
+#     other files, compiles the whole set, and re-runs until the cross-document
+#     references stop changing — again, the minimum needed. The search follows
+#     \include / \input too, so an \externaldocument hidden in an included file
+#     (a split-up document) is still found;
+#   * STOPS at the first real LaTeX/biber error, shows you that error, and does
+#     nothing else (so the message can't scroll away). Fix it and re-run `ltx`;
+#   * hides the normal flood of compiler chatter and instead prints a tidy
+#     SUMMARY of the warnings that matter (undefined \ref / \cite, multiply
+#     defined labels, bibliography problems) for you to act on.
+#
+# Usage:
+#   ltx file                 # file.tex  (the .tex is optional). This ALSO builds
+#                            #   any \externaldocument{...} (xr) targets it finds,
+#                            #   so for cross-document refs this is all you need.
+#   ltx file other           # rarely needed: also build 'other' when it is NOT
+#                            #   linked via a literal \externaldocument (e.g. the
+#                            #   link is hidden inside a macro, or the docs are
+#                            #   simply unrelated but you want them built together)
+#   ltx -v file              # verbose: show full latexmk/pdflatex output too
+#   ltx -c file              # clean aux/log files (keep the PDF), then stop
+#   ltx -C file              # clean EVERYTHING including the PDF, then stop
+#   ltx -h                   # help
+#
+# Re-running after a fix is cheap: latexmk only redoes what changed.
+
+PROG=$(basename "$0")
+export PATH="/Library/TeX/texbin:$PATH"
+
+# Keep TeX from wrapping the .log at 79 columns, so warnings stay on one line
+# and can be parsed reliably.
+export max_print_line=1000 error_line=254 half_error_line=238
+
+# ---- colors (only when writing to a terminal) ----
+if [ -t 1 ]; then
+  B=$'\e[1m'; R=$'\e[31m'; Y=$'\e[33m'; G=$'\e[32m'; C=$'\e[36m'; D=$'\e[2m'; X=$'\e[0m'
+else
+  B=; R=; Y=; G=; C=; D=; X=
+fi
+
+usage() { sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'; }
+
+if ! command -v latexmk >/dev/null 2>&1; then
+  echo "${R}$PROG: latexmk not found in /Library/TeX/texbin. Install MacTeX/TeX Live.${X}" >&2
+  exit 127
+fi
+
+# ---- parse arguments ----
+VERBOSE=0
+CLEAN=0          # 1 = -c (aux only), 2 = -C (everything)
+DOCS=()
+for a in "$@"; do
+  case "$a" in
+    -v|--verbose) VERBOSE=1 ;;
+    -c|--clean)   CLEAN=1 ;;
+    -C|--Clean)   CLEAN=2 ;;
+    -h|--help)    usage; exit 0 ;;
+    -*)           echo "${R}$PROG: unknown option '$a'${X}" >&2; exit 2 ;;
+    *)            DOCS+=("${a%.tex}") ;;
+  esac
+done
+
+if [ ${#DOCS[@]} -eq 0 ]; then usage; exit 2; fi
+
+# ---- expand the document set with \externaldocument (xr) dependencies ----
+# (skips commented-out lines; resolves transitively)
+contains() { # contains <needle> <haystack...>
+  local n="$1"; shift
+  local x
+  for x in "$@"; do [ "$x" = "$n" ] && return 0; done
+  return 1
+}
+
+# Print every \externaldocument{...} target reachable from a document — looking
+# not only in the document's own .tex but also in every file it pulls in with
+# \include{...}, \input{...}, or bare "\input file" (and their children,
+# recursively). This way xr cross-references are still detected when a document
+# is split across several files. \include/\input files are NOT compiled on their
+# own; they are parts of one document (latexmk already tracks them as sources).
+SCANNED=""   # cycle guard for the recursive include/input walk
+xr_targets_of() {
+  local f="${1%.tex}.tex"
+  [ -f "$f" ] || return 0
+  case " $SCANNED " in *" $f "*) return 0 ;; esac
+  SCANNED="$SCANNED $f"
+  local body children child
+  body=$(grep -vE '^[[:space:]]*%' "$f" 2>/dev/null)
+  # \externaldocument targets declared in this file
+  printf '%s\n' "$body" \
+    | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+    | sed -E 's/.*\{([^}]*)\}/\1/'
+  # children pulled in via \include{...}, \input{...}, or "\input file"
+  children=$( { printf '%s\n' "$body" | grep -oE '\\(include|input)[[:space:]]*\{[^}]*\}' | sed -E 's/.*\{([^}]*)\}/\1/';
+               printf '%s\n' "$body" | grep -oE '\\input[[:space:]]+[^[:space:]{}\\%]+' | sed -E 's/^\\input[[:space:]]+//'; } )
+  while IFS= read -r child; do
+    [ -n "$child" ] || continue
+    xr_targets_of "$child"
+  done <<EOF
+$children
+EOF
+}
+
+ALLDOCS=()
+QUEUE=("${DOCS[@]}")
+while [ ${#QUEUE[@]} -gt 0 ]; do
+  d="${QUEUE[0]}"; QUEUE=("${QUEUE[@]:1}")
+  d="${d%.tex}"
+  contains "$d" "${ALLDOCS[@]}" && continue
+  ALLDOCS+=("$d")
+  while IFS= read -r dep; do
+    dep="${dep%.tex}"
+    [ -n "$dep" ] || continue
+    contains "$dep" "${ALLDOCS[@]}" || QUEUE+=("$dep")
+  done <<EOF
+$(xr_targets_of "$d")
+EOF
+done
+
+# ---- clean mode ----
+if [ "$CLEAN" -ne 0 ]; then
+  for b in "${ALLDOCS[@]}"; do
+    if [ "$CLEAN" -eq 2 ]; then latexmk -C "$b" >/dev/null 2>&1; else latexmk -c "$b" >/dev/null 2>&1; fi
+  done
+  echo "${G}Cleaned:${X} ${ALLDOCS[*]}"
+  exit 0
+fi
+
+# ---- the pdflatex command latexmk should use ----
+# batchmode keeps the terminal clean (all detail still goes to the .log, which
+# we parse); halt-on-error stops at the very first real error.
+if [ "$VERBOSE" -eq 1 ]; then
+  PDFLATEX='pdflatex -file-line-error -halt-on-error -interaction=nonstopmode %O %S'
+else
+  PDFLATEX='pdflatex -file-line-error -halt-on-error -interaction=batchmode %O %S'
+fi
+LM_COMMON=(-pdf "-pdflatex=$PDFLATEX")
+
+compile_one() { # compile_one <base> [force]  -> returns latexmk exit status
+  local b="$1" force="${2:-0}" rc
+  if [ ! -f "$b.tex" ]; then
+    echo "${R}$PROG: $b.tex not found${X}" >&2
+    return 2
+  fi
+  local opts=("${LM_COMMON[@]}")
+  [ "$force" -eq 1 ] && opts+=(-g)   # force reprocessing (for cross-doc passes)
+  [ "$VERBOSE" -eq 0 ] && printf "%s\n" "${D}→ compiling $b.tex${X}"
+  if [ "$VERBOSE" -eq 1 ]; then
+    latexmk "${opts[@]}" "$b"; rc=$?
+  else
+    # Suppress latexmk's own chatter; everything we need is in the .log.
+    latexmk "${opts[@]}" "$b" >/dev/null 2>&1; rc=$?
+  fi
+  return $rc
+}
+
+# fingerprint of every document's cross-reference state (.aux/.bcf)
+fingerprint() {
+  local b
+  for b in "${ALLDOCS[@]}"; do
+    [ -f "$b.aux" ] && md5 -q "$b.aux" 2>/dev/null
+    [ -f "$b.bcf" ] && md5 -q "$b.bcf" 2>/dev/null
+  done | md5 -q 2>/dev/null
+}
+
+# ---- report a build error and bail out ----
+report_error() {
+  local b="$1"
+  local log="$b.log" blg="$b.blg" n
+  echo
+  echo "${R}${B}✗ Build stopped — error in $b.tex${X}"
+  echo "${R}--------------------------------------------------------------------${X}"
+  if [ -f "$log" ]; then
+    n=$(grep -nE '^(!|[^[:space:]].*\.tex:[0-9]+:)' "$log" | head -1 | cut -d: -f1)
+    if [ -n "$n" ]; then
+      # Print from the error line, stopping at the "TeX memory usage" banner
+      # (noise) or after ~16 lines, whichever comes first.
+      awk -v s="$n" 'NR>=s {
+        if ($0 ~ /Here is how much of TeX.?s memory/) exit
+        print; c++; if (c>=16) exit
+      }' "$log" | sed 's/^/  /'
+    fi
+  fi
+  # bibliography errors (biber/bibtex) if no TeX error was shown
+  if [ -z "${n:-}" ] && [ -f "$blg" ]; then
+    grep -iE 'error' "$blg" | head -12 | sed 's/^/  /'
+  fi
+  echo "${R}--------------------------------------------------------------------${X}"
+  echo "${Y}Fix the error above, then run:${X} ${B}$PROG ${DOCS[*]}${X}"
+  echo "${D}(latexmk will resume and only redo what's needed.)${X}"
+}
+
+# ---- compile ----
+if [ ${#ALLDOCS[@]} -eq 1 ]; then
+  # Single document: latexmk already does the minimum number of runs internally.
+  if ! compile_one "${ALLDOCS[0]}" 0; then report_error "${ALLDOCS[0]}"; exit 1; fi
+else
+  # Multiple documents with xr cross-references.
+  # Pass 1 (normal): compile each so every .aux/.bcf exists. On this pass a
+  # document cannot see another's .aux yet, so cross-document \ref/\cite are
+  # still unresolved here — that's expected.
+  for b in "${ALLDOCS[@]}"; do
+    if ! compile_one "$b" 0; then report_error "$b"; exit 1; fi
+  done
+  # Forced passes: now that every .aux exists, recompile so each document reads
+  # the others' references. Repeat only until the .aux files stop changing, so we
+  # do no more passes than necessary.
+  prev=$(fingerprint); iter=0; converged=0
+  while :; do
+    iter=$((iter + 1))
+    for b in "${ALLDOCS[@]}"; do
+      if ! compile_one "$b" 1; then report_error "$b"; exit 1; fi
+    done
+    fp=$(fingerprint)
+    if [ "$fp" = "$prev" ]; then converged=1; break; fi
+    prev="$fp"
+    if [ "$iter" -ge 6 ]; then break; fi
+  done
+  [ "$converged" -eq 0 ] && echo "${Y}Note: cross-references did not fully stabilize after several passes.${X}"
+fi
+
+# ============================ WARNING SUMMARY ============================
+field() { # field <line> <sed-expr>
+  printf '%s' "$1" | sed -nE "$2"
+}
+
+UNDEF_REF=(); UNDEF_CITE=(); MULTI=(); BIB=(); PKG=(); BOXES=0
+
+for b in "${ALLDOCS[@]}"; do
+  log="$b.log"; blg="$b.blg"
+  [ -f "$log" ] || continue
+
+  # undefined references (\ref, \pageref, \eqref, xr cross-doc refs)
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    lbl=$(printf '%s' "$line" | sed -E "s/.*[\`']([^']*)'.*/\1/")
+    pg=$(field "$line" "s/.* on page ([0-9]+).*/\1/p")
+    ln=$(field "$line" "s/.* input line ([0-9]+).*/\1/p")
+    loc=""; [ -n "$pg" ] && loc="p.$pg"; [ -n "$ln" ] && loc="${loc:+$loc, }line $ln"
+    UNDEF_REF+=("$b.tex: \`$lbl'${loc:+  ($loc)}")
+  done < <(grep -hE "LaTeX Warning: Reference" "$log" 2>/dev/null | grep -i "undefined")
+
+  # undefined citations (\cite, \cite*, \citet, \parencite, ...)
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    lbl=$(printf '%s' "$line" | sed -E "s/.*[\`']([^']*)'.*/\1/")
+    ln=$(field "$line" "s/.* input line ([0-9]+).*/\1/p")
+    UNDEF_CITE+=("$b.tex: \`$lbl'${ln:+  (line $ln)}")
+  done < <(grep -hE "LaTeX Warning: Citation" "$log" 2>/dev/null | grep -i "undefined")
+
+  # multiply defined labels
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    lbl=$(printf '%s' "$line" | sed -E "s/.*[\`']([^']*)'.*/\1/")
+    MULTI+=("$b.tex: \`$lbl'")
+  done < <(grep -hE "LaTeX Warning: .*multiply defined" "$log" 2>/dev/null)
+
+  # important package warnings (bibliography engines), excluding "rerun" hints
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    PKG+=("$b.tex: $(printf '%s' "$line" | sed -E 's/^(Package [A-Za-z]+ Warning: )//')")
+  done < <(grep -hE "Package (natbib|biblatex) Warning:" "$log" 2>/dev/null \
+           | grep -viE "rerun|please \(?re\)?run|undefined|multiply")
+
+  # overfull/underfull boxes — counted but treated as trivial
+  bc=$(grep -hcE "^(Overfull|Underfull) \\\\[hv]box" "$log" 2>/dev/null)
+  BOXES=$((BOXES + ${bc:-0}))
+
+  # biber / bibtex log warnings + errors (e.g. missing database entry)
+  if [ -f "$blg" ]; then
+    # Figure out which .bib database(s) feed this document, so each message can
+    # name the file its offending entry lives in (handy with several .bib files).
+    #   biber:  "... data source 'file.bib'"    bibtex: "Database file #N: file.bib"
+    bibfiles=()
+    while IFS= read -r bf; do
+      [ -n "$bf" ] && bibfiles+=("$bf")
+    done < <( { grep -hoE "data source '[^']+'" "$blg" 2>/dev/null | sed -E "s/data source '([^']+)'/\1/";
+                grep -hE "^Database file #" "$blg" 2>/dev/null | sed -E 's/^Database file #[0-9]+: *//'; } )
+    # Fallback: read \addbibresource / \bibliography from the .tex if the .blg
+    # named no sources.
+    if [ ${#bibfiles[@]} -eq 0 ] && [ -f "$b.tex" ]; then
+      while IFS= read -r bf; do
+        bf=$(printf '%s' "$bf" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        [ -n "$bf" ] && bibfiles+=("${bf%.bib}.bib")
+      done < <(grep -hoE '\\addbibresource(\[[^]]*\])?\{[^}]*\}|\\bibliography\{[^}]*\}' "$b.tex" 2>/dev/null \
+               | sed -E 's/.*\{([^}]*)\}/\1/' | tr ',' '\n')
+    fi
+
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      msg=$(printf '%s' "$line" | sed -E 's/^(WARN|ERROR) - //; s/^Warning--//')
+      # Pull the offending entry key out of the message: most engine warnings end
+      # in "... in KEY"; missing/duplicate-entry messages put it in `quotes'.
+      key=$(printf '%s' "$msg" | sed -nE 's/.*[[:space:]]in[[:space:]]+([A-Za-z0-9][A-Za-z0-9:_.+-]*)[[:space:]]*$/\1/p')
+      [ -z "$key" ] && key=$(printf '%s' "$msg" | sed -nE "s/^[^\`']*[\`']([^']+)'.*/\1/p")
+      # Locate that key's .bib file. perl slurps the whole file so entries whose
+      # type and key sit on separate lines still match; \Q quotes the key safely.
+      src=""
+      if [ -n "$key" ]; then
+        for bf in "${bibfiles[@]}"; do
+          [ -f "$bf" ] || continue
+          if KEY="$key" perl -0777 -ne 'exit(/\@[A-Za-z]+\s*\{\s*\Q$ENV{KEY}\E\s*,/ ? 0 : 1)' "$bf" 2>/dev/null; then
+            src=$(basename "$bf"); break
+          fi
+        done
+      fi
+      BIB+=("$b${src:+ [$src]}: $msg")
+    done < <(grep -hE "^(WARN|ERROR) - |^Warning--" "$blg" 2>/dev/null)
+  fi
+done
+
+# de-duplicate helper
+print_list() { printf '%s\n' "$@" | grep -v '^$' | sort -u | sed 's/^/   • /'; }
+
+echo
+echo "${B}================== BUILD SUMMARY ==================${X}"
+PROBLEMS=0
+
+if [ ${#UNDEF_REF[@]} -gt 0 ]; then
+  PROBLEMS=1
+  echo "${R}${B}✗ Undefined references (${#UNDEF_REF[@]})${X}  ${D}— a \\ref/\\eqref/\\pageref points at nothing${X}"
+  print_list "${UNDEF_REF[@]}"
+fi
+if [ ${#UNDEF_CITE[@]} -gt 0 ]; then
+  PROBLEMS=1
+  echo "${R}${B}✗ Undefined citations (${#UNDEF_CITE[@]})${X}  ${D}— a \\cite/\\cite* key isn't in the bibliography${X}"
+  print_list "${UNDEF_CITE[@]}"
+fi
+if [ ${#MULTI[@]} -gt 0 ]; then
+  PROBLEMS=1
+  echo "${Y}${B}⚠ Multiply-defined labels (${#MULTI[@]})${X}  ${D}— same \\label used twice${X}"
+  print_list "${MULTI[@]}"
+fi
+if [ ${#BIB[@]} -gt 0 ]; then
+  PROBLEMS=1
+  echo "${Y}${B}⚠ Bibliography (biber/bibtex) messages (${#BIB[@]})${X}"
+  print_list "${BIB[@]}"
+fi
+if [ ${#PKG[@]} -gt 0 ]; then
+  PROBLEMS=1
+  echo "${Y}${B}⚠ Bibliography package warnings (${#PKG[@]})${X}"
+  print_list "${PKG[@]}"
+fi
+
+if [ "$PROBLEMS" -eq 0 ]; then
+  echo "${G}${B}✓ No important warnings.${X}"
+fi
+[ "$BOXES" -gt 0 ] && echo "${D}(${BOXES} overfull/underfull box warnings hidden — usually cosmetic)${X}"
+
+echo "${B}--------------------------------------------------${X}"
+for b in "${ALLDOCS[@]}"; do
+  [ -f "$b.pdf" ] && echo "${G}✓ $b.pdf${X}"
+done
+echo "${B}==================================================${X}"
+exit 0
