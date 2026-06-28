@@ -46,6 +46,28 @@ ltx -h          # help
 
 ### Install
 
+From the repo directory:
+
 ```sh
-install -m 0755 ltx ~/bin/ltx   # or anywhere on your PATH
+./install.sh
+```
+
+This installs `ltx` to `~/bin/ltx` (creating `~/bin` if needed). To use another
+directory, set `INSTALL_DIR`:
+
+```sh
+INSTALL_DIR=/usr/local/bin ./install.sh
+```
+
+If `~/bin` is not already on your `PATH`, add to `~/.zshrc`:
+
+```sh
+export PATH="$HOME/bin:$PATH"
+```
+
+Manual install (same result):
+
+```sh
+mkdir -p ~/bin
+install -m 0755 ltx ~/bin/ltx
 ```
