@@ -3,8 +3,10 @@
 # ltx — smart LaTeX build wrapper around latexmk.
 #
 # Does, in one command:
-#   * the MINIMUM number of pdflatex runs (latexmk figures this out), so no
-#     wasted compiles and no guessing how many times to run;
+#   * the MINIMUM number of pdflatex/xelatex/lualatex runs (latexmk figures this
+#     out), so no wasted compiles and no guessing how many times to run;
+#   * picks pdflatex, xelatex, or lualatex automatically by scanning the
+#     document (magic comments, \\usepackage{fontspec}, beamer themes, etc.);
 #   * runs biber OR bibtex automatically, only when actually needed;
 #   * handles `xr` cross-document references (\externaldocument): it finds the
 #     other files, compiles the whole set, and re-runs until the cross-document
@@ -130,37 +132,205 @@ done
 if [ "$CLEAN" -ne 0 ]; then
   for b in "${ALLDOCS[@]}"; do
     if [ "$CLEAN" -eq 2 ]; then latexmk -C "$b" >/dev/null 2>&1; else latexmk -c "$b" >/dev/null 2>&1; fi
+    rm -f "${b}.ltx-engine" "${b}.ltx-summary" "${b}.ltx-skim"
   done
+  rm -f .ltx-summary-* 2>/dev/null
   echo "${G}Cleaned:${X} ${ALLDOCS[*]}"
   exit 0
 fi
 
-# ---- the pdflatex command latexmk should use ----
-# batchmode keeps the terminal clean (all detail still goes to the .log, which
-# we parse); halt-on-error stops at the very first real error.
-if [ "$VERBOSE" -eq 1 ]; then
-  PDFLATEX='pdflatex -file-line-error -halt-on-error -interaction=nonstopmode %O %S'
-else
-  PDFLATEX='pdflatex -file-line-error -halt-on-error -interaction=batchmode %O %S'
-fi
-LM_COMMON=(-pdf "-pdflatex=$PDFLATEX")
+# ---- TeX engine: auto-detect pdflatex vs xelatex vs lualatex ----
+# XeTeX/LuaTeX-only packages (fontspec works with both; default to xelatex).
+XELATEX_PKGS='fontspec|unicode-math|polyglossia|mathspec|xltxtra|xunicode'
 
-compile_one() { # compile_one <base> [force]  -> returns latexmk exit status
-  local b="$1" force="${2:-0}" rc=0 out
+# In-memory cache (bash 3.2): ENGINE_KEYS[i] -> ENGINE_VALS[i]
+ENGINE_KEYS=(); ENGINE_VALS=()
+
+_engine_mem_get() {
+  local b="$1" i
+  for i in "${!ENGINE_KEYS[@]}"; do
+    [ "${ENGINE_KEYS[$i]}" = "$b" ] && { printf '%s' "${ENGINE_VALS[$i]}"; return 0; }
+  done
+  return 1
+}
+_engine_mem_set() { ENGINE_KEYS+=("$1"); ENGINE_VALS+=("$2"); }
+
+_engine_cache_file() { printf '%s.ltx-engine' "$1"; }
+
+_engine_cache_record() { # path<TAB>mtime<TAB>size
+  [ -f "$1" ] && printf '%s\t%s\t%s\n' "$1" $(stat -f '%m %z' "$1" 2>/dev/null)
+}
+
+_engine_cache_read() {
+  local b="$1" cf="$(_engine_cache_file "$b")" engine path mt sz cur
+  [ -f "$cf" ] || return 1
+  { read -r engine; } < "$cf" || return 1
+  while IFS=$'\t' read -r path mt sz; do
+    [ -n "$path" ] || continue
+    cur=$(stat -f '%m %z' "$path" 2>/dev/null) || return 1
+    [ "$cur" = "$mt $sz" ] || return 1
+  done < <(tail -n +2 "$cf")
+  printf '%s' "$engine"
+}
+
+_engine_cache_write() {
+  local b="$1" engine="$2" f="${b}.tex" cf="$(_engine_cache_file "$b")" tf sty recorded=""
+  _engine_cache_record_once() {
+    case " $recorded " in *" $1 "*) return ;; esac
+    recorded="$recorded $1"
+    _engine_cache_record "$1"
+  }
+  {
+    printf '%s\n' "$engine"
+    _engine_cache_record_once "$f"
+    TEX_TREE_SCANNED=""
+    while IFS= read -r tf; do _engine_cache_record_once "$tf"; done < <(_tex_tree "$f")
+    while IFS= read -r sty; do _engine_cache_record_once "$sty"; done < <(_theme_sty_paths "$f")
+  } > "$cf"
+}
+
+_tex_tree() { # _tex_tree <file.tex>  -> prints reachable .tex paths (include/input)
+  local f="$1" body child
+  [ -f "$f" ] || return 0
+  case " $TEX_TREE_SCANNED " in *" $f "*) return 0 ;; esac
+  TEX_TREE_SCANNED="$TEX_TREE_SCANNED $f"
+  printf '%s\n' "$f"
+  body=$(grep -vE '^[[:space:]]*%' "$f" 2>/dev/null) || return 0
+  while IFS= read -r child; do
+    [ -n "$child" ] && _tex_tree "${child%.tex}.tex"
+  done < <( { printf '%s\n' "$body" | grep -oE '\\(include|input)[[:space:]]*\{[^}]*\}' | sed -E 's/.*\{([^}]*)\}/\1/';
+              printf '%s\n' "$body" | grep -oE '\\input[[:space:]]+[^[:space:]{}\\%]+' | sed -E 's/^\\input[[:space:]]+//'; } )
+}
+
+_theme_sty_paths() { # _theme_sty_paths <file.tex>  -> beamer theme .sty paths
+  local root="$1" tf body line cmd name p
+  TEX_TREE_SCANNED=""
+  while IFS= read -r tf; do
+    body=$(grep -vE '^[[:space:]]*%' "$tf" 2>/dev/null) || continue
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      cmd=$(printf '%s' "$line" | sed -E 's/\\([a-z]+).*/\1/')
+      name=$(printf '%s' "$line" | sed -E 's/.*\{([^}]*)\}/\1/')
+      p=$(_engine_resolve_sty "$cmd" "$name")
+      [ -n "$p" ] && printf '%s\n' "$p"
+    done <<EOF
+$(printf '%s\n' "$body" | grep -oE '\\(usetheme|usecolortheme|usefonttheme|useoutertheme|useinnertheme)\{[^}]*\}')
+EOF
+  done < <(_tex_tree "$root")
+}
+
+_engine_file_has_xe() {
+  grep -vE '^[[:space:]]*%' "$1" 2>/dev/null \
+    | grep -qE '\\(usepackage|RequirePackage)(\\[[^]]*\\])?\{[^}]*('"${XELATEX_PKGS}"')'
+}
+
+_engine_resolve_sty() {
+  local cmd="$1" name="$2" p
+  case "$cmd" in
+    usetheme)        p=$(kpsewhich "beamertheme${name}.sty" 2>/dev/null) ;;
+    usecolortheme)   p=$(kpsewhich "beamercolortheme${name}.sty" 2>/dev/null) ;;
+    usefonttheme)    p=$(kpsewhich "beamerfonttheme${name}.sty" 2>/dev/null) ;;
+    useoutertheme)   p=$(kpsewhich "beameroutertheme${name}.sty" 2>/dev/null) ;;
+    useinnertheme)   p=$(kpsewhich "beamerinnertheme${name}.sty" 2>/dev/null) ;;
+    *)               return 1 ;;
+  esac
+  [ -n "$p" ] && printf '%s\n' "$p"
+}
+
+# Follow RequirePackage in a .sty (themes only; depth-limited). Skips common
+# pdfLaTeX packages so we don't kpsewhich every texlive package in a big preamble.
+_engine_sty_needs_xe() {
+  local f="$1" depth="${2:-0}" body name dep
+  [ -f "$f" ] || return 1
+  [ "$depth" -le 4 ] || return 1
+  _engine_file_has_xe "$f" && return 0
+  body=$(grep -vE '^[[:space:]]*%' "$f" 2>/dev/null) || return 1
+  while IFS= read -r name; do
+    name=$(printf '%s' "$name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$name" ] || continue
+    case "$name" in
+      amsmath|amssymb|graphicx|tikz|hyperref|geometry|xcolor|ifthen|calc|etoolbox|kvoptions|keyval|l3kernel|l3backend|fontenc|inputenc|babel|natbib|biblatex)
+        continue ;;
+    esac
+    echo "$name" | grep -qE "^($XELATEX_PKGS)$" && return 0
+    dep=$(kpsewhich "${name}.sty" 2>/dev/null) || continue
+    _engine_sty_needs_xe "$dep" $((depth + 1)) && return 0
+  done <<EOF
+$(printf '%s\n' "$body" | grep -oE '\\RequirePackage(\[[^]]*\])?\{[^}]*\}' | sed -E 's/.*\{([^}]*)\}/\1/' | tr ',' '\n')
+EOF
+  return 1
+}
+
+_detect_engine_slow() {
+  local b="$1" f="${b}.tex" m dir tf sty
+  [ -f "$f" ] || { echo pdflatex; return; }
+
+  m=$(head -30 "$f" | grep -iE '%[[:space:]]*![Tt][Ee]X[[:space:]]+(TS-)?program[[:space:]]*=' | head -1)
+  if echo "$m" | grep -qi lualatex; then echo lualatex; return; fi
+  if echo "$m" | grep -qi xelatex; then echo xelatex; return; fi
+
+  for dir in . "$(dirname "$f")"; do
+    [ -f "$dir/.latexmkrc" ] || continue
+    if grep -qE '\$pdf_mode[[:space:]]*=[[:space:]]*5' "$dir/.latexmkrc" 2>/dev/null; then
+      echo xelatex; return
+    fi
+    if grep -qE '\$pdf_mode[[:space:]]*=[[:space:]]*4' "$dir/.latexmkrc" 2>/dev/null; then
+      echo lualatex; return
+    fi
+  done
+
+  TEX_TREE_SCANNED=""
+  while IFS= read -r tf; do
+    _engine_file_has_xe "$tf" && { echo xelatex; return; }
+  done < <(_tex_tree "$f")
+
+  while IFS= read -r sty; do
+    _engine_sty_needs_xe "$sty" 0 && { echo xelatex; return; }
+  done < <(_theme_sty_paths "$f")
+
+  echo pdflatex
+}
+
+detect_engine() {
+  local b="$1" e
+  e=$(_engine_mem_get "$b") && { printf '%s' "$e"; return; }
+  e=$(_engine_cache_read "$b") && { _engine_mem_set "$b" "$e"; printf '%s' "$e"; return; }
+  e=$(_detect_engine_slow "$b")
+  _engine_mem_set "$b" "$e"
+  _engine_cache_write "$b" "$e"
+  printf '%s' "$e"
+}
+
+tex_interaction() {
+  [ "$VERBOSE" -eq 1 ] && echo nonstopmode || echo batchmode
+}
+
+lm_engine_opts() { # lm_engine_opts <base> [engine]
+  local b="$1" engine="${2:-$(detect_engine "$b")}" icmd
+  icmd="-file-line-error -halt-on-error -interaction=$(tex_interaction) %O %S"
+  case "$engine" in
+    xelatex)  printf '%s\n' -xelatex "-xelatex=xelatex $icmd" ;;
+    lualatex) printf '%s\n' -lualatex "-lualatex=lualatex $icmd" ;;
+    *)        printf '%s\n' -pdf "-pdflatex=pdflatex $icmd" ;;
+  esac
+}
+
+compile_one() {
+  local b="$1" force="${2:-0}" rc=0 out engine
   if [ ! -f "$b.tex" ]; then
     echo "${R}$PROG: $b.tex not found${X}" >&2
     return 2
   fi
-  local opts=("${LM_COMMON[@]}")
+  engine=$(detect_engine "$b")
+  local opts=()
+  while IFS= read -r o; do opts+=("$o"); done < <(lm_engine_opts "$b" "$engine")
   [ "$force" -eq 1 ] && opts+=(-g)
   if [ "$VERBOSE" -eq 1 ]; then
     latexmk "${opts[@]}" "$b"; rc=$?
   else
-    # Suppress latexmk's own chatter; everything we need is in the .log.
     out=$(latexmk "${opts[@]}" "$b" 2>&1) || rc=$?
-    # Only announce when latexmk actually ran something (not "Nothing to do for").
     if ! echo "$out" | grep -q "Latexmk: Nothing to do for"; then
-      printf "%s\n" "${D}→ compiling $b.tex${X}"
+      printf "%s\n" "${D}→ compiling $b.tex${X} ${D}($engine)${X}"
     fi
   fi
   return $rc
@@ -205,24 +375,46 @@ needs_xr_catchup() {
 # ---- report a build error and bail out ----
 report_error() {
   local b="$1"
-  local log="$b.log" blg="$b.blg" n
+  local log="$b.log" blg="$b.blg" n shown=0 engine
+  engine=$(detect_engine "$b")
   echo
-  echo "${R}${B}✗ Build stopped — error in $b.tex${X}"
+  echo "${R}${B}✗ Build stopped — error in $b.tex${X} ${D}($engine)${X}"
   echo "${R}--------------------------------------------------------------------${X}"
   if [ -f "$log" ]; then
-    n=$(grep -nE '^(!|[^[:space:]].*\.tex:[0-9]+:)' "$log" | head -1 | cut -d: -f1)
+    # -file-line-error lines: file.tex:12:, file.sty:40:, etc.  (-a: binary-safe logs)
+    n=$(grep -anE '^(!|[^[:space:]]+\.(tex|sty|cls|clo|ldf|def):[0-9]+:)' "$log" 2>/dev/null \
+        | head -1 | cut -d: -f1)
     if [ -n "$n" ]; then
-      # Print from the error line, stopping at the "TeX memory usage" banner
-      # (noise) or after ~16 lines, whichever comes first.
       awk -v s="$n" 'NR>=s {
         if ($0 ~ /Here is how much of TeX.?s memory/) exit
-        print; c++; if (c>=16) exit
+        print; c++; if (c>=20) exit
       }' "$log" | sed 's/^/  /'
+      shown=1
     fi
+    if [ "$shown" -eq 0 ]; then
+      grep -aE '^(! |Package .* Error:|==> Fatal error|Emergency stop|! LaTeX Error)' "$log" 2>/dev/null \
+        | head -12 | sed 's/^/  /'
+      [ "$(grep -acE '^(! |Package .* Error:|==> Fatal error|Emergency stop|! LaTeX Error)' "$log" 2>/dev/null || echo 0)" -gt 0 ] && shown=1
+    fi
+    if [ "$shown" -eq 0 ]; then
+      strings "$log" 2>/dev/null \
+        | grep -E '(\.(tex|sty|cls):[0-9]+:|^! |Error:|Fatal error|Emergency stop|Cannot be run with|not found)' \
+        | tail -12 | sed 's/^/  /'
+      shown=1
+    fi
+    if grep -aq 'Cannot be run with pdftex' "$log" 2>/dev/null \
+       || strings "$log" 2>/dev/null | grep -q 'Cannot be run with pdftex'; then
+      echo "${Y}  Hint: a package here requires XeLaTeX or LuaLaTeX, not pdfLaTeX.${X}"
+    fi
+    if [ "$shown" -eq 0 ]; then
+      echo "${D}  (No parseable error in $log — try: ltx -v $b)${X}"
+    fi
+  else
+    echo "${D}  (No $log file — try: ltx -v $b)${X}"
   fi
-  # bibliography errors (biber/bibtex) if no TeX error was shown
-  if [ -z "${n:-}" ] && [ -f "$blg" ]; then
-    grep -iE 'error' "$blg" | head -12 | sed 's/^/  /'
+  # bibliography errors if nothing useful came from the .log
+  if [ "$shown" -eq 0 ] && [ -f "$blg" ]; then
+    grep -aiE 'error' "$blg" | head -12 | sed 's/^/  /'
   fi
   echo "${R}--------------------------------------------------------------------${X}"
   echo "${Y}Fix the error above, then run:${X} ${B}$PROG ${DOCS[*]}${X}"
@@ -230,6 +422,9 @@ report_error() {
 }
 
 # ---- compile ----
+# Detect engines once up front (cached for the rest of this run).
+for b in "${ALLDOCS[@]}"; do detect_engine "$b" >/dev/null; done
+
 if [ ${#ALLDOCS[@]} -eq 1 ]; then
   # Single document: latexmk already does the minimum number of runs internally.
   if ! compile_one "${ALLDOCS[0]}"; then report_error "${ALLDOCS[0]}"; exit 1; fi
@@ -274,19 +469,110 @@ _biblabels_from_aux() { # _biblabels_from_aux <file.aux>  -> prints cite keys
 }
 
 # Open PDF in Skim, or reload it if already open there (macOS only).
+# Skip the reload when the PDF is unchanged since the last successful view.
 skim_view_pdf() {
   local pdf="$1"
   local displayline="/Applications/Skim.app/Contents/SharedSupport/displayline"
+  local dir base sf cur
   [ -f "$pdf" ] && [ -x "$displayline" ] || return 0
-  pdf=$(cd "$(dirname "$pdf")" && pwd)/$(basename "$pdf")
-  "$displayline" -r 1 "$pdf" 2>/dev/null
+  dir=$(cd "$(dirname "$pdf")" && pwd)
+  pdf="$dir/$(basename "$pdf")"
+  base=$(basename "$pdf" .pdf)
+  sf="$dir/$base.ltx-skim"
+  cur=$(stat -f '%m %z' "$pdf" 2>/dev/null) || cur=
+  if [ -n "$cur" ] && [ -f "$sf" ] && [ "$(cat "$sf" 2>/dev/null)" = "$cur" ]; then
+    return 0
+  fi
+  "$displayline" -r 1 "$pdf" 2>/dev/null || return 0
+  [ -n "$cur" ] && printf '%s' "$cur" > "$sf"
+}
+
+# ---- warning-summary cache (mtime/size deps, same idea as .ltx-engine) ----
+_summary_deps=()
+
+_summary_dep() { # record a file this summary depends on
+  local p="$1" i
+  [ -f "$p" ] || return 0
+  for i in "${!_summary_deps[@]}"; do
+    [ "${_summary_deps[$i]%%$'\t'*}" = "$p" ] && return 0
+  done
+  _summary_deps+=("$(printf '%s\t%s\t%s' "$p" $(stat -f '%m %z' "$p" 2>/dev/null))")
+}
+
+_summary_cache_path() {
+  if [ ${#ALLDOCS[@]} -eq 1 ]; then
+    printf '%s.ltx-summary' "${ALLDOCS[0]}"
+  else
+    printf '.ltx-summary-%s' "$(printf '%s\n' "${ALLDOCS[@]}" | sort | paste -sd+ -)"
+  fi
+}
+
+_summary_cache_read() {
+  local cf line section="" path mt sz cur in_deps=0 saw_deps=0
+  cf=$(_summary_cache_path)
+  [ -f "$cf" ] || return 1
+  while IFS= read -r line; do
+    if [ "$line" = '@DEPS' ]; then in_deps=1; saw_deps=1; continue; fi
+    if [ "$in_deps" -eq 1 ]; then
+      path=${line%%$'\t'*}
+      mt=${line#*$'\t'}; sz=${mt#*$'\t'}; mt=${mt%%$'\t'*}
+      cur=$(stat -f '%m %z' "$path" 2>/dev/null) || return 1
+      [ "$cur" = "$mt $sz" ] || return 1
+    fi
+  done < "$cf"
+  [ "$saw_deps" -eq 1 ] || return 1
+  UNDEF_REF=(); UNDEF_CITE=(); MULTI=(); BIB=(); PKG=(); BOXES=0
+  in_deps=0
+  while IFS= read -r line; do
+    [ "$line" = '@DEPS' ] && break
+    case "$line" in
+      LTXSUMMARY*) continue ;;
+      BOXES*) BOXES=${line#BOXES }; continue ;;
+      @UNDEF_REF)   section=UNDEF_REF;   continue ;;
+      @UNDEF_CITE)  section=UNDEF_CITE;  continue ;;
+      @MULTI)       section=MULTI;       continue ;;
+      @BIB)         section=BIB;         continue ;;
+      @PKG)         section=PKG;         continue ;;
+      @*)           section="";          continue ;;
+    esac
+    [ -z "$section" ] || [ -z "$line" ] && continue
+    case "$section" in
+      UNDEF_REF)  UNDEF_REF+=("$line") ;;
+      UNDEF_CITE) UNDEF_CITE+=("$line") ;;
+      MULTI)      MULTI+=("$line") ;;
+      BIB)        BIB+=("$line") ;;
+      PKG)        PKG+=("$line") ;;
+    esac
+  done < "$cf"
+  return 0
+}
+
+_summary_cache_write() {
+  local cf="$(_summary_cache_path)" entry
+  {
+    echo 'LTXSUMMARY 1'
+    echo "BOXES $BOXES"
+    echo '@UNDEF_REF';  for entry in "${UNDEF_REF[@]}";  do printf '%s\n' "$entry"; done
+    echo '@UNDEF_CITE'; for entry in "${UNDEF_CITE[@]}"; do printf '%s\n' "$entry"; done
+    echo '@MULTI';      for entry in "${MULTI[@]}";      do printf '%s\n' "$entry"; done
+    echo '@BIB';        for entry in "${BIB[@]}";        do printf '%s\n' "$entry"; done
+    echo '@PKG';        for entry in "${PKG[@]}";        do printf '%s\n' "$entry"; done
+    echo '@DEPS'
+    for entry in "${_summary_deps[@]}"; do printf '%s\n' "$entry"; done
+  } > "$cf"
 }
 
 UNDEF_REF=(); UNDEF_CITE=(); MULTI=(); BIB=(); PKG=(); BOXES=0
+SUMMARY_CACHED=0
+_summary_cache_read && SUMMARY_CACHED=1
+
+if [ "$SUMMARY_CACHED" -eq 0 ]; then
+  _summary_deps=()
 
 for b in "${ALLDOCS[@]}"; do
   log="$b.log"; blg="$b.blg"
   [ -f "$log" ] || continue
+  _summary_dep "$log"
 
   # undefined references (\ref, \pageref, \eqref, xr cross-doc refs)
   while IFS= read -r line; do
@@ -314,14 +600,17 @@ for b in "${ALLDOCS[@]}"; do
   biblabels=()
   aux="$b.aux"
   if [ -f "$aux" ]; then
+    _summary_dep "$aux"
     while IFS= read -r bk; do
       [ -n "$bk" ] && biblabels+=("$bk")
     done < <(_biblabels_from_aux "$aux")
   fi
   # xr partners can inject the same \bibcite labels into this document.
   if [ -f "$b.tex" ]; then
+    _summary_dep "$b.tex"
     while IFS= read -r ext; do
       ext="${ext%.tex}"; eaux="$ext.aux"
+      _summary_dep "$eaux"
       while IFS= read -r bk; do
         [ -n "$bk" ] && biblabels+=("$bk")
       done < <(_biblabels_from_aux "$eaux")
@@ -349,6 +638,7 @@ for b in "${ALLDOCS[@]}"; do
 
   # biber / bibtex log warnings + errors (e.g. missing database entry)
   if [ -f "$blg" ]; then
+    _summary_dep "$blg"
     # Figure out which .bib database(s) feed this document, so each message can
     # name the file its offending entry lives in (handy with several .bib files).
     #   biber:  "... data source 'file.bib'"    bibtex: "Database file #N: file.bib"
@@ -366,6 +656,9 @@ for b in "${ALLDOCS[@]}"; do
       done < <(grep -hoE '\\addbibresource(\[[^]]*\])?\{[^}]*\}|\\bibliography\{[^}]*\}' "$b.tex" 2>/dev/null \
                | sed -E 's/.*\{([^}]*)\}/\1/' | tr ',' '\n')
     fi
+    for bf in "${bibfiles[@]}"; do
+      [ -f "$bf" ] && _summary_dep "$bf"
+    done
 
     while IFS= read -r line; do
       [ -z "$line" ] && continue
@@ -389,6 +682,10 @@ for b in "${ALLDOCS[@]}"; do
     done < <(grep -hE "^(WARN|ERROR) - |^Warning--" "$blg" 2>/dev/null)
   fi
 done
+
+_summary_cache_write
+
+fi
 
 # de-duplicate helper
 print_list() { printf '%s\n' "$@" | grep -v '^$' | sort -u | sed 's/^/   • /'; }
