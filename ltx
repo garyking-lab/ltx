@@ -307,7 +307,8 @@ tex_interaction() {
 
 lm_engine_opts() { # lm_engine_opts <base> [engine]
   local b="$1" engine="${2:-$(detect_engine "$b")}" icmd
-  icmd="-file-line-error -halt-on-error -interaction=$(tex_interaction) %O %S"
+  # -synctex=1: Skim ↔ Emacs line sync (Shift-Cmd-click / C-c C-v)
+  icmd="-synctex=1 -file-line-error -halt-on-error -interaction=$(tex_interaction) %O %S"
   case "$engine" in
     xelatex)  printf '%s\n' -xelatex "-xelatex=xelatex $icmd" ;;
     lualatex) printf '%s\n' -lualatex "-lualatex=lualatex $icmd" ;;
