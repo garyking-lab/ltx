@@ -25,6 +25,9 @@ summarizes the warnings that actually matter. It wraps
   detects a change — not a forced full rebuild every time.
 - **Skim integration (macOS).** On success, opens the PDF you asked for in Skim,
   or reloads it if already open.
+- **Tidy `build/` folder.** Aux/log/fdb (and ltx caches) go in a shared `build/`
+  subfolder for every `.tex` in the project. The PDF and SyncTeX file stay next
+  to the `.tex` (Skim ↔ Emacs line sync unchanged). Override with `LTX_AUXDIR=…`.
 
 ### Requirements
 
@@ -52,8 +55,9 @@ From the repo directory:
 ./install.sh
 ```
 
-This installs `ltx` to `~/bin/ltx` (creating `~/bin` if needed). To use another
-directory, set `INSTALL_DIR`:
+This installs `ltx` to `~/bin/ltx` (creating `~/bin` if needed) and merges the
+auxdir settings into `~/.latexmkrc` (so plain `latexmk` and Emacs agree with
+`ltx`). To use another directory, set `INSTALL_DIR`:
 
 ```sh
 INSTALL_DIR=/usr/local/bin ./install.sh
@@ -70,4 +74,7 @@ Manual install (same result):
 ```sh
 mkdir -p ~/bin
 install -m 0755 ltx ~/bin/ltx
+# optional: copy or merge latexmkrc into ~/.latexmkrc
 ```
+
+Add `build/` to your project `.gitignore` if you track LaTeX sources in git.

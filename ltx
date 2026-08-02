@@ -20,6 +20,8 @@
 #     defined labels, bibliography problems) for you to act on;
 #   * on macOS, opens the resulting PDF in Skim when the build succeeds (or
 #     reloads it there if Skim already has that file open).
+#   * keeps the source folder tidy: latexmk aux/log/fdb (and ltx caches) go in a
+#     shared build/ subfolder; the PDF and SyncTeX stay next to the .tex.
 #
 # Usage:
 #   ltx file                 # file.tex  (the .tex is optional). This ALSO builds
@@ -35,9 +37,38 @@
 #   ltx -h                   # help
 #
 # Re-running after a fix is cheap: latexmk only redoes what changed.
+# Override the aux folder with LTX_AUXDIR=... (default: build).
 
 PROG=$(basename "$0")
 export PATH="/Library/TeX/texbin:$PATH"
+
+# Shared aux directory for all .tex files in the project folder. PDF + SyncTeX
+# stay beside the source (latexmk -emulate-aux-dir moves them back).
+AUXDIR="${LTX_AUXDIR:-build}"
+
+# xr's \externaldocument{foo} opens foo.aux via TeX \openin (searches TEXINPUTS).
+# latexmk keeps .aux under $AUXDIR, so put that dir on the search path. Prefer
+# the source dir first so project \input/\include still resolve locally.
+# Trailing colon keeps the built-in texmf search path.
+export TEXINPUTS=".:${AUXDIR}:${TEXINPUTS:-}"
+
+aux() { # aux <base> <ext>  ->  $AUXDIR/base.ext
+  printf '%s/%s.%s' "$AUXDIR" "$1" "$2"
+}
+
+ensure_auxdir() { mkdir -p "$AUXDIR"; }
+
+# Remove pre-auxdir leftovers next to the .tex (and .fls, which latexmk leaves
+# in the source dir even with -auxdir). Safe to run before every compile.
+purge_stale_source_aux() {
+  local b="$1"
+  rm -f \
+    "$b.aux" "$b.bbl" "$b.bcf" "$b.blg" "$b.fls" "$b.fdb_latexmk" \
+    "$b.log" "$b.out" "$b.toc" "$b.lof" "$b.lot" "$b.nav" "$b.snm" "$b.vrb" \
+    "$b.idx" "$b.ilg" "$b.ind" "$b.glo" "$b.gls" "$b.run.xml" \
+    "$b.ltx-engine" "$b.ltx-summary" "$b.ltx-skim" \
+    "$b"-blx.bib "$b".*.blg 2>/dev/null
+}
 
 # Keep TeX from wrapping the .log at 79 columns, so warnings stay on one line
 # and can be parsed reliably.
@@ -50,7 +81,7 @@ else
   B=; R=; Y=; G=; C=; D=; X=
 fi
 
-usage() { sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//'; }
 
 if ! command -v latexmk >/dev/null 2>&1; then
   echo "${R}$PROG: latexmk not found in /Library/TeX/texbin. Install MacTeX/TeX Live.${X}" >&2
@@ -130,11 +161,18 @@ done
 
 # ---- clean mode ----
 if [ "$CLEAN" -ne 0 ]; then
+  ensure_auxdir
   for b in "${ALLDOCS[@]}"; do
-    if [ "$CLEAN" -eq 2 ]; then latexmk -C "$b" >/dev/null 2>&1; else latexmk -c "$b" >/dev/null 2>&1; fi
-    rm -f "${b}.ltx-engine" "${b}.ltx-summary" "${b}.ltx-skim"
+    if [ "$CLEAN" -eq 2 ]; then
+      latexmk -C -auxdir="$AUXDIR" -emulate-aux-dir "$b" >/dev/null 2>&1
+    else
+      latexmk -c -auxdir="$AUXDIR" -emulate-aux-dir "$b" >/dev/null 2>&1
+    fi
+    rm -f "$(aux "$b" ltx-engine)" "$(aux "$b" ltx-summary)" "$(aux "$b" ltx-skim)"
+    purge_stale_source_aux "$b"
   done
-  rm -f .ltx-summary-* 2>/dev/null
+  rm -f "$AUXDIR"/.ltx-summary-* .ltx-summary-* 2>/dev/null
+  rmdir "$AUXDIR" 2>/dev/null || true
   echo "${G}Cleaned:${X} ${ALLDOCS[*]}"
   exit 0
 fi
@@ -155,7 +193,7 @@ _engine_mem_get() {
 }
 _engine_mem_set() { ENGINE_KEYS+=("$1"); ENGINE_VALS+=("$2"); }
 
-_engine_cache_file() { printf '%s.ltx-engine' "$1"; }
+_engine_cache_file() { printf '%s/%s.ltx-engine' "$AUXDIR" "$1"; }
 
 _engine_cache_record() { # path<TAB>mtime<TAB>size
   [ -f "$1" ] && printf '%s\t%s\t%s\n' "$1" $(stat -f '%m %z' "$1" 2>/dev/null)
@@ -175,6 +213,7 @@ _engine_cache_read() {
 
 _engine_cache_write() {
   local b="$1" engine="$2" f="${b}.tex" cf="$(_engine_cache_file "$b")" tf sty recorded=""
+  ensure_auxdir
   _engine_cache_record_once() {
     case " $recorded " in *" $1 "*) return ;; esac
     recorded="$recorded $1"
@@ -322,8 +361,10 @@ compile_one() {
     echo "${R}$PROG: $b.tex not found${X}" >&2
     return 2
   fi
+  ensure_auxdir
+  purge_stale_source_aux "$b"
   engine=$(detect_engine "$b")
-  local opts=()
+  local opts=(-auxdir="$AUXDIR" -emulate-aux-dir)
   while IFS= read -r o; do opts+=("$o"); done < <(lm_engine_opts "$b" "$engine")
   [ "$force" -eq 1 ] && opts+=(-g)
   if [ "$VERBOSE" -eq 1 ]; then
@@ -339,10 +380,10 @@ compile_one() {
 
 # fingerprint of every document's cross-reference state (.aux/.bcf)
 fingerprint() {
-  local b
+  local b f
   for b in "${ALLDOCS[@]}"; do
-    [ -f "$b.aux" ] && md5 -q "$b.aux" 2>/dev/null
-    [ -f "$b.bcf" ] && md5 -q "$b.bcf" 2>/dev/null
+    f=$(aux "$b" aux); [ -f "$f" ] && md5 -q "$f" 2>/dev/null
+    f=$(aux "$b" bcf); [ -f "$f" ] && md5 -q "$f" 2>/dev/null
   done | md5 -q 2>/dev/null
 }
 
@@ -361,14 +402,21 @@ xr_partners_of() {
 # build) we need one forced pass.
 needs_xr_catchup() {
   local b="$1" ext eaux pdf="$b.pdf" fls="$b.fls"
+  # latexmk -emulate-aux-dir usually moves .fls next to the .tex; some layouts
+  # leave it under $AUXDIR.
+  [ -f "$fls" ] || fls=$(aux "$b" fls)
   [ -f "$pdf" ] || return 0
   while IFS= read -r ext; do
-    ext="${ext%.tex}"; eaux="$ext.aux"
+    ext="${ext%.tex}"; eaux=$(aux "$ext" aux)
     [ -f "$eaux" ] || continue
-    if [ -f "$fls" ] && grep -qF "$eaux" "$fls" 2>/dev/null; then
+    # .fls may mention build/foo.aux or just foo.aux depending on latexmk version
+    if [ -f "$fls" ] && { grep -qF "$eaux" "$fls" 2>/dev/null || grep -qF "$ext.aux" "$fls" 2>/dev/null; }; then
       continue   # latexmk already tracks this partner .aux
     fi
-    [ "$eaux" -nt "$pdf" ] && return 0
+    # Partner .aux exists but is not in .fls yet (cold build). Do not require
+    # eaux -nt pdf: same-second mtimes on a fast machine skip the forced pass
+    # and leave \ref as ??.
+    return 0
   done < <(xr_partners_of "$b")
   return 1
 }
@@ -376,7 +424,11 @@ needs_xr_catchup() {
 # ---- report a build error and bail out ----
 report_error() {
   local b="$1"
-  local log="$b.log" blg="$b.blg" n shown=0 engine
+  local log blg n shown=0 engine
+  log=$(aux "$b" log); blg=$(aux "$b" blg)
+  # Fall back to source-dir logs (pre-auxdir builds / odd latexmk layouts)
+  [ -f "$log" ] || log="$b.log"
+  [ -f "$blg" ] || blg="$b.blg"
   engine=$(detect_engine "$b")
   echo
   echo "${R}${B}✗ Build stopped — error in $b.tex${X} ${D}($engine)${X}"
@@ -479,7 +531,9 @@ skim_view_pdf() {
   dir=$(cd "$(dirname "$pdf")" && pwd)
   pdf="$dir/$(basename "$pdf")"
   base=$(basename "$pdf" .pdf)
-  sf="$dir/$base.ltx-skim"
+  # Cache stamp in build/ (same folder for every doc in this project)
+  mkdir -p "$dir/$AUXDIR"
+  sf="$dir/$AUXDIR/$base.ltx-skim"
   cur=$(stat -f '%m %z' "$pdf" 2>/dev/null) || cur=
   if [ -n "$cur" ] && [ -f "$sf" ] && [ "$(cat "$sf" 2>/dev/null)" = "$cur" ]; then
     return 0
@@ -501,10 +555,11 @@ _summary_dep() { # record a file this summary depends on
 }
 
 _summary_cache_path() {
+  ensure_auxdir
   if [ ${#ALLDOCS[@]} -eq 1 ]; then
-    printf '%s.ltx-summary' "${ALLDOCS[0]}"
+    printf '%s/%s.ltx-summary' "$AUXDIR" "${ALLDOCS[0]}"
   else
-    printf '.ltx-summary-%s' "$(printf '%s\n' "${ALLDOCS[@]}" | sort | paste -sd+ -)"
+    printf '%s/.ltx-summary-%s' "$AUXDIR" "$(printf '%s\n' "${ALLDOCS[@]}" | sort | paste -sd+ -)"
   fi
 }
 
@@ -571,7 +626,9 @@ if [ "$SUMMARY_CACHED" -eq 0 ]; then
   _summary_deps=()
 
 for b in "${ALLDOCS[@]}"; do
-  log="$b.log"; blg="$b.blg"
+  log=$(aux "$b" log); blg=$(aux "$b" blg)
+  [ -f "$log" ] || log="$b.log"
+  [ -f "$blg" ] || blg="$b.blg"
   [ -f "$log" ] || continue
   _summary_dep "$log"
 
@@ -599,18 +656,20 @@ for b in "${ALLDOCS[@]}"; do
   # files and LaTeX warns "Label `key' multiply defined" even though no \label
   # in the source is duplicated. Those are harmless; only report real \label clashes.
   biblabels=()
-  aux="$b.aux"
-  if [ -f "$aux" ]; then
-    _summary_dep "$aux"
+  eaux=$(aux "$b" aux)
+  [ -f "$eaux" ] || eaux="$b.aux"
+  if [ -f "$eaux" ]; then
+    _summary_dep "$eaux"
     while IFS= read -r bk; do
       [ -n "$bk" ] && biblabels+=("$bk")
-    done < <(_biblabels_from_aux "$aux")
+    done < <(_biblabels_from_aux "$eaux")
   fi
   # xr partners can inject the same \bibcite labels into this document.
   if [ -f "$b.tex" ]; then
     _summary_dep "$b.tex"
     while IFS= read -r ext; do
-      ext="${ext%.tex}"; eaux="$ext.aux"
+      ext="${ext%.tex}"; eaux=$(aux "$ext" aux)
+      [ -f "$eaux" ] || eaux="$ext.aux"
       _summary_dep "$eaux"
       while IFS= read -r bk; do
         [ -n "$bk" ] && biblabels+=("$bk")
