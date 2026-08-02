@@ -20,8 +20,8 @@
 #     defined labels, bibliography problems) for you to act on;
 #   * on macOS, opens the resulting PDF in Skim when the build succeeds (or
 #     reloads it there if Skim already has that file open).
-#   * keeps the source folder tidy: latexmk aux/log/fdb (and ltx caches) go in a
-#     shared build/ subfolder; the PDF and SyncTeX stay next to the .tex.
+#   * keeps the source folder tidy: latexmk aux/log/fdb/.fls (and ltx caches) go
+#     in a shared build/ subfolder; the PDF and SyncTeX stay next to the .tex.
 #
 # Usage:
 #   ltx file                 # file.tex  (the .tex is optional). This ALSO builds
@@ -58,8 +58,8 @@ aux() { # aux <base> <ext>  ->  $AUXDIR/base.ext
 
 ensure_auxdir() { mkdir -p "$AUXDIR"; }
 
-# Remove pre-auxdir leftovers next to the .tex (and .fls, which latexmk leaves
-# in the source dir even with -auxdir). Safe to run before every compile.
+# Remove pre-auxdir leftovers next to the .tex (and a stray .fls latexmk may
+# have parked there). Safe to run before every compile.
 purge_stale_source_aux() {
   local b="$1"
   rm -f \
@@ -68,6 +68,16 @@ purge_stale_source_aux() {
     "$b.idx" "$b.ilg" "$b.ind" "$b.glo" "$b.gls" "$b.run.xml" \
     "$b.ltx-engine" "$b.ltx-summary" "$b.ltx-skim" \
     "$b"-blx.bib "$b".*.blg 2>/dev/null
+}
+
+# latexmk -emulate-aux-dir moves .fls next to the .tex after each real run.
+# Stow it under $AUXDIR so the source folder stays tidy. Safe for speed:
+# incremental "Nothing to do" is driven by build/*.fdb_latexmk, not .fls.
+stow_fls() {
+  local b="$1"
+  [ -f "$b.fls" ] || return 0
+  ensure_auxdir
+  mv -f "$b.fls" "$(aux "$b" fls)"
 }
 
 # Keep TeX from wrapping the .log at 79 columns, so warnings stay on one line
@@ -168,7 +178,7 @@ if [ "$CLEAN" -ne 0 ]; then
     else
       latexmk -c -auxdir="$AUXDIR" -emulate-aux-dir "$b" >/dev/null 2>&1
     fi
-    rm -f "$(aux "$b" ltx-engine)" "$(aux "$b" ltx-summary)" "$(aux "$b" ltx-skim)"
+    rm -f "$(aux "$b" ltx-engine)" "$(aux "$b" ltx-summary)" "$(aux "$b" ltx-skim)" "$(aux "$b" fls)"
     purge_stale_source_aux "$b"
   done
   rm -f "$AUXDIR"/.ltx-summary-* .ltx-summary-* 2>/dev/null
@@ -375,6 +385,7 @@ compile_one() {
       printf "%s\n" "${D}→ compiling $b.tex${X} ${D}($engine)${X}"
     fi
   fi
+  stow_fls "$b"
   return $rc
 }
 
@@ -401,10 +412,10 @@ xr_partners_of() {
 # it in the .fls file and handles later updates; until then (typical on a cold
 # build) we need one forced pass.
 needs_xr_catchup() {
-  local b="$1" ext eaux pdf="$b.pdf" fls="$b.fls"
-  # latexmk -emulate-aux-dir usually moves .fls next to the .tex; some layouts
-  # leave it under $AUXDIR.
-  [ -f "$fls" ] || fls=$(aux "$b" fls)
+  local b="$1" ext eaux pdf="$b.pdf" fls
+  # Prefer stowed .fls under $AUXDIR; fall back to a stray source-dir copy.
+  fls=$(aux "$b" fls)
+  [ -f "$fls" ] || fls="$b.fls"
   [ -f "$pdf" ] || return 0
   while IFS= read -r ext; do
     ext="${ext%.tex}"; eaux=$(aux "$ext" aux)
@@ -788,6 +799,7 @@ fi
 echo "${B}--------------------------------------------------${X}"
 for b in "${ALLDOCS[@]}"; do
   [ -f "$b.pdf" ] && echo "${G}✓ $b.pdf${X}"
+  stow_fls "$b"   # belt-and-suspenders if a path skipped compile_one's stow
 done
 echo "${B}==================================================${X}"
 

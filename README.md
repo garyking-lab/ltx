@@ -25,9 +25,10 @@ summarizes the warnings that actually matter. It wraps
   detects a change — not a forced full rebuild every time.
 - **Skim integration (macOS).** On success, opens the PDF you asked for in Skim,
   or reloads it if already open.
-- **Tidy `build/` folder.** Aux/log/fdb (and ltx caches) go in a shared `build/`
-  subfolder for every `.tex` in the project. The PDF and SyncTeX file stay next
-  to the `.tex` (Skim ↔ Emacs line sync unchanged). Override with `LTX_AUXDIR=…`.
+- **Tidy `build/` folder.** Aux/log/fdb/fls (and ltx caches) go in a shared
+  `build/` subfolder for every `.tex` in the project. The PDF and SyncTeX file
+  stay next to the `.tex` (Skim ↔ Emacs line sync unchanged). Override with
+  `LTX_AUXDIR=…`.
 
 ### Requirements
 
