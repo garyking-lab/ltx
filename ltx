@@ -19,7 +19,8 @@
 #     SUMMARY of the warnings that matter (undefined \ref / \cite, multiply
 #     defined labels, bibliography problems) for you to act on;
 #   * on macOS, opens the resulting PDF in Skim when the build succeeds (or
-#     reloads it there if Skim already has that file open).
+#     reloads it there if Skim already has that file open), and brings Skim
+#     to the front on the same Space as the terminal that ran ltx.
 #   * keeps the source folder tidy: latexmk aux/log/fdb/.fls (and ltx caches) go
 #     in a shared build/ subfolder; the PDF and SyncTeX stay next to the .tex.
 #   * if Emacs or VS Code left a different aux layout (PDF in build/, aux next
@@ -636,24 +637,63 @@ _biblabels_from_aux() { # _biblabels_from_aux <file.aux>  -> prints cite keys
     | sed -E 's/\\abx@aux@cite\{[^}]+\}\{([^}]+)\}.*/\1/'
 }
 
-# Open PDF in Skim, or reload it if already open there (macOS only).
-# Skip the reload when the PDF is unchanged since the last successful view.
+# Open/reload PDF in Skim and bring that window to the front on THIS Space
+# (the Space of the terminal that ran ltx), not Skim's existing Space.
+# Reload from disk only when the PDF changed; always raise the window.
 skim_view_pdf() {
   local pdf="$1"
   local displayline="/Applications/Skim.app/Contents/SharedSupport/displayline"
-  local dir base sf cur
-  [ -f "$pdf" ] && [ -x "$displayline" ] || return 0
+  local dir base sf cur reload=0
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ -f "$pdf" ] || return 0
   dir=$(cd "$(dirname "$pdf")" && pwd)
   pdf="$dir/$(basename "$pdf")"
   base=$(basename "$pdf" .pdf)
-  # Cache stamp in build/ (same folder for every doc in this project)
   mkdir -p "$dir/$AUXDIR"
   sf="$dir/$AUXDIR/$base.ltx-skim"
   cur=$(stat -f '%m %z' "$pdf" 2>/dev/null) || cur=
-  if [ -n "$cur" ] && [ -f "$sf" ] && [ "$(cat "$sf" 2>/dev/null)" = "$cur" ]; then
-    return 0
+  if [ -z "$cur" ] || [ ! -f "$sf" ] || [ "$(cat "$sf" 2>/dev/null)" != "$cur" ]; then
+    reload=1
   fi
-  "$displayline" -r 1 "$pdf" 2>/dev/null || return 0
+  if ! /usr/bin/osascript - "$pdf" "$reload" >/dev/null 2>&1 <<'APPLESCRIPT'
+on run argv
+  set pdfPath to item 1 of argv
+  set doReload to (item 2 of argv is "1")
+  set pdfFile to POSIX file pdfPath
+  tell application "System Events"
+    set onThisSpace to false
+    if exists process "Skim" then
+      tell process "Skim" to set onThisSpace to ((count of windows) > 0)
+    end if
+  end tell
+  tell application "Skim"
+    if not onThisSpace then
+      repeat with d in (get documents)
+        try
+          if (POSIX path of (get file of d)) is pdfPath then close d
+        end try
+      end repeat
+    end if
+    open pdfFile
+    if onThisSpace and doReload then
+      try
+        revert (first document whose (POSIX path of (get file)) is pdfPath)
+      end try
+    end if
+  end tell
+  tell application "System Events" to tell process "Skim"
+    set frontmost to true
+    try
+      perform action "AXRaise" of window 1
+    end try
+  end tell
+end run
+APPLESCRIPT
+  then
+    # No Automation permission yet, or Skim missing: old displayline path.
+    [ -x "$displayline" ] || return 0
+    "$displayline" -r 1 "$pdf" 2>/dev/null || return 0
+  fi
   [ -n "$cur" ] && printf '%s' "$cur" > "$sf"
 }
 
