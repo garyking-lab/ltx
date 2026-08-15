@@ -29,6 +29,12 @@ summarizes the warnings that actually matter. It wraps
   `build/` subfolder for every `.tex` in the project. The PDF and SyncTeX file
   stay next to the `.tex` (Skim ↔ Emacs line sync unchanged). Override with
   `LTX_AUXDIR=…`.
+- **Foreign aux from Emacs/VS Code.** If those editors left a different
+  layout (aux beside the `.tex`, PDF in `build/`, or another engine), `ltx`
+  clears **that document's** aux before building. It does not wipe aux on
+  every run. If a compile still fails, it clears that document once and
+  retries, so leftover aux is not reported as a source error. A real `.tex`
+  error is shown after that one retry.
 
 ### Requirements
 

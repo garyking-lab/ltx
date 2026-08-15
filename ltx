@@ -22,6 +22,11 @@
 #     reloads it there if Skim already has that file open).
 #   * keeps the source folder tidy: latexmk aux/log/fdb/.fls (and ltx caches) go
 #     in a shared build/ subfolder; the PDF and SyncTeX stay next to the .tex.
+#   * if Emacs or VS Code left a different aux layout (PDF in build/, aux next
+#     to the .tex, or a different engine), clears THAT document's aux only —
+#     not on every run, and not the whole project. If a compile still fails,
+#     clears that document once and retries — so leftover aux does not get
+#     reported as a source error. A real .tex error is shown after that retry.
 #
 # Usage:
 #   ltx file                 # file.tex  (the .tex is optional). This ALSO builds
@@ -59,7 +64,8 @@ aux() { # aux <base> <ext>  ->  $AUXDIR/base.ext
 ensure_auxdir() { mkdir -p "$AUXDIR"; }
 
 # Remove pre-auxdir leftovers next to the .tex (and a stray .fls latexmk may
-# have parked there). Safe to run before every compile.
+# have parked there). Cheap: only deletes files that should never sit beside
+# the .tex when we use -auxdir=build. Safe to run before every compile.
 purge_stale_source_aux() {
   local b="$1"
   rm -f \
@@ -78,6 +84,74 @@ stow_fls() {
   [ -f "$b.fls" ] || return 0
   ensure_auxdir
   mv -f "$b.fls" "$(aux "$b" fls)"
+}
+
+# Quoted paths in an fdb whose final component is FILE, ignoring those whose
+# parent directory is $AUXDIR (relative, ./, or absolute).
+_fdb_source_paths() {
+  local fdb="$1" file="$2"
+  grep -oE '"[^"]*'"${file}"'"' "$fdb" 2>/dev/null \
+    | grep -vE "/${AUXDIR}/${file}\"|\"${AUXDIR}/${file}\""
+}
+
+# True when latexmk's database matches ltx's layout (aux in $AUXDIR, PDF
+# beside the .tex, same engine). A mismatch usually means Emacs/VS Code
+# ran latexmk with -outdir=… or a different engine.
+fdb_is_compatible() {
+  local b="$1" engine="$2" fdb rec dest
+  fdb=$(aux "$b" fdb_latexmk)
+  [ -f "$fdb" ] || fdb="$b.fdb_latexmk"
+  [ -f "$fdb" ] || return 0
+
+  rec=$(sed -nE 's/^\["(pdflatex|xelatex|lualatex)"\].*/\1/p' "$fdb" | head -1)
+  if [ -n "$rec" ] && [ "$rec" != "$engine" ]; then
+    return 1
+  fi
+
+  # Dest PDF on the engine line: ltx wants foo.pdf, not build/foo.pdf.
+  dest=$(sed -nE 's/^\["(pdflatex|xelatex|lualatex)"\] [0-9.]+ "[^"]+" "([^"]+)".*/\2/p' "$fdb" | head -1)
+  case "$dest" in
+    "${AUXDIR}/${b}.pdf"|*/"${AUXDIR}/${b}.pdf") return 1 ;;
+  esac
+  if grep -qE "\"([^\"]*/)?${AUXDIR}/${b}\\.pdf\"" "$fdb" \
+     && [ -z "$(_fdb_source_paths "$fdb" "${b}.pdf")" ]; then
+    return 1
+  fi
+
+  # Aux generated in the source dir (no auxdir) — TeX would read that stale
+  # copy first because TEXINPUTS starts with ".".
+  if [ -n "$(_fdb_source_paths "$fdb" "${b}.aux")" ]; then
+    return 1
+  fi
+  return 0
+}
+
+# Wipe one document's aux/fdb (keep the PDF). Partner documents untouched.
+reset_aux_for() {
+  local b="$1"
+  echo "${D}→ clearing stale aux for $b.tex (left by another editor)${X}"
+  latexmk -c -auxdir="$AUXDIR" -emulate-aux-dir "$b" >/dev/null 2>&1 || true
+  purge_stale_source_aux "$b"
+  rm -f \
+    "$(aux "$b" fdb_latexmk)" "$(aux "$b" aux)" "$(aux "$b" bbl)" \
+    "$(aux "$b" bcf)" "$(aux "$b" blg)" "$(aux "$b" log)" \
+    "$(aux "$b" out)" "$(aux "$b" toc)" "$(aux "$b" lof)" "$(aux "$b" lot)" \
+    "$(aux "$b" fls)" "$(aux "$b" run.xml)" "$(aux "$b" nav)" "$(aux "$b" snm)" \
+    "$(aux "$b" ltx-summary)"
+}
+
+# latexmk/log messages that usually mean a leftover aux, not a real source bug.
+looks_like_stale_aux() {
+  local b="$1" msg="$2" log
+  printf '%s' "$msg" | grep -qiE \
+    'I don.t know how to make|Rules are not consistent|Failure to make|can.t write on|cannot write on' \
+    && return 0
+  log=$(aux "$b" log)
+  [ -f "$log" ] || log="$b.log"
+  [ -f "$log" ] || return 1
+  grep -aiqE \
+    'Missing \\begin\{document\}|file ended while scanning|No file .+\.aux|I can.t write on file' \
+    "$log" 2>/dev/null
 }
 
 # Keep TeX from wrapping the .log at 79 columns, so warnings stay on one line
@@ -365,15 +439,9 @@ lm_engine_opts() { # lm_engine_opts <base> [engine]
   esac
 }
 
-compile_one() {
-  local b="$1" force="${2:-0}" rc=0 out engine
-  if [ ! -f "$b.tex" ]; then
-    echo "${R}$PROG: $b.tex not found${X}" >&2
-    return 2
-  fi
-  ensure_auxdir
-  purge_stale_source_aux "$b"
-  engine=$(detect_engine "$b")
+_run_latexmk() {
+  local b="$1" force="$2" engine="$3"
+  local rc=0 out=""
   local opts=(-auxdir="$AUXDIR" -emulate-aux-dir)
   while IFS= read -r o; do opts+=("$o"); done < <(lm_engine_opts "$b" "$engine")
   [ "$force" -eq 1 ] && opts+=(-g)
@@ -386,7 +454,43 @@ compile_one() {
     fi
   fi
   stow_fls "$b"
+  COMPILE_OUT=$out
   return $rc
+}
+
+compile_one() {
+  local b="$1" force="${2:-0}" engine already_reset=0 had_build_state=0
+  if [ ! -f "$b.tex" ]; then
+    echo "${R}$PROG: $b.tex not found${X}" >&2
+    return 2
+  fi
+  ensure_auxdir
+  engine=$(detect_engine "$b")
+  if [ -f "$(aux "$b" fdb_latexmk)" ] || [ -f "$(aux "$b" aux)" ]; then
+    had_build_state=1
+  fi
+  if fdb_is_compatible "$b" "$engine"; then
+    purge_stale_source_aux "$b"
+  else
+    reset_aux_for "$b"
+    already_reset=1
+  fi
+  if _run_latexmk "$b" "$force" "$engine"; then
+    return 0
+  fi
+  # First compile failed. If we trusted existing build/ aux and have not
+  # already wiped it, clear once and retry — another program's leftover
+  # files often produce generic TeX errors, not just obvious latexmk
+  # messages. Skip a cold start or a compile that already began clean:
+  # a second attempt would only repeat a real .tex error.
+  if [ "$already_reset" -eq 0 ] && {
+       [ "$had_build_state" -eq 1 ] || looks_like_stale_aux "$b" "${COMPILE_OUT:-}"
+     }; then
+    reset_aux_for "$b"
+    _run_latexmk "$b" 1 "$engine"
+    return $?
+  fi
+  return 1
 }
 
 # fingerprint of every document's cross-reference state (.aux/.bcf)
