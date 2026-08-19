@@ -434,10 +434,36 @@ lm_engine_opts() { # lm_engine_opts <base> [engine]
   # -synctex=1: Skim ↔ Emacs line sync (Shift-Cmd-click / C-c C-v)
   icmd="-synctex=1 -file-line-error -halt-on-error -interaction=$(tex_interaction) %O %S"
   case "$engine" in
-    xelatex)  printf '%s\n' -xelatex "-xelatex=xelatex $icmd" ;;
-    lualatex) printf '%s\n' -lualatex "-lualatex=lualatex $icmd" ;;
+    # Xe/Lua logs are often UTF-8/binary; latexmk 4.77 sometimes misses
+    # "Rerun to get" there and stops a pass too soon. Give it more tries.
+    xelatex)  printf '%s\n' -xelatex "-xelatex=xelatex $icmd" -e '$max_repeat=8' ;;
+    lualatex) printf '%s\n' -lualatex "-lualatex=lualatex $icmd" -e '$max_repeat=8' ;;
     *)        printf '%s\n' -pdf "-pdflatex=pdflatex $icmd" ;;
   esac
+}
+
+# True when the .log still asks for another engine pass. grep -a: XeLaTeX
+# logs can contain binary/UTF-8 (fontspec, CJK) that would hide the hint.
+log_needs_rerun() {
+  local b="$1" log
+  log=$(aux "$b" log)
+  [ -f "$log" ] || log="$b.log"
+  [ -f "$log" ] || return 1
+  grep -aiqE \
+    'Rerun to get|Label\(s\) may have changed|Citation\(s\) may have changed|Please \(re\)?run |rerunfilecheck' \
+    "$log" 2>/dev/null
+}
+
+# After latexmk "succeeds", Xe/Lua may still need extra passes the fdb missed.
+finish_engine_passes() {
+  local b="$1" engine="$2" extra=0
+  case "$engine" in xelatex|lualatex) ;; *) return 0 ;; esac
+  while [ "$extra" -lt 3 ] && log_needs_rerun "$b"; do
+    extra=$((extra + 1))
+    echo "${D}→ extra $engine pass $extra for $b.tex (log still asks for a rerun)${X}"
+    _run_latexmk "$b" 1 "$engine" || return 1
+  done
+  return 0
 }
 
 _run_latexmk() {
@@ -477,7 +503,8 @@ compile_one() {
     already_reset=1
   fi
   if _run_latexmk "$b" "$force" "$engine"; then
-    return 0
+    finish_engine_passes "$b" "$engine"
+    return $?
   fi
   # First compile failed. If we trusted existing build/ aux and have not
   # already wiped it, clear once and retry — another program's leftover
@@ -488,8 +515,11 @@ compile_one() {
        [ "$had_build_state" -eq 1 ] || looks_like_stale_aux "$b" "${COMPILE_OUT:-}"
      }; then
     reset_aux_for "$b"
-    _run_latexmk "$b" 1 "$engine"
-    return $?
+    if _run_latexmk "$b" 1 "$engine"; then
+      finish_engine_passes "$b" "$engine"
+      return $?
+    fi
+    return 1
   fi
   return 1
 }

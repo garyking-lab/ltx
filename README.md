@@ -7,8 +7,11 @@ A single command that compiles a LaTeX document correctly and quietly, then
 summarizes the warnings that actually matter. It wraps
 [`latexmk`](https://ctan.org/pkg/latexmk) and adds:
 
-- **Minimum number of runs.** `latexmk` figures out how many `pdflatex` passes
-  are needed (for `\ref`, `\tableofcontents`, etc.) — no guessing, no extra runs.
+- **Minimum number of runs.** `latexmk` figures out how many `pdflatex` /
+  `xelatex` / `lualatex` passes are needed (for `\ref`, `\tableofcontents`,
+  etc.). For Xe/Lua, `ltx` also re-reads the log (binary-safe) and forces
+  extra passes if it still says “Rerun to get…”, which latexmk sometimes
+  misses.
 - **Right bibliography engine, only when needed.** Runs `biber` *or* `bibtex`
   automatically based on the document.
 - **Cross-document references (`xr`).** Detects `\externaldocument{...}` targets,
