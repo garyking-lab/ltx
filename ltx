@@ -38,6 +38,8 @@
 #                            #   link is hidden inside a macro, or the docs are
 #                            #   simply unrelated but you want them built together)
 #   ltx -v file              # verbose: show full latexmk/pdflatex output too
+#   ltx -n|--noskim file     # compile as usual, but do not raise Skim
+#                            #   (for an editor on-save build)
 #   ltx -c file              # clean aux/log files (keep the PDF), then stop
 #   ltx -C file              # clean EVERYTHING including the PDF, then stop
 #   ltx -h                   # help
@@ -175,11 +177,13 @@ fi
 
 # ---- parse arguments ----
 VERBOSE=0
+NOSKIM=0         # 1 = compile only (VS Code on-save: do not raise Skim)
 CLEAN=0          # 1 = -c (aux only), 2 = -C (everything)
 DOCS=()
 for a in "$@"; do
   case "$a" in
     -v|--verbose) VERBOSE=1 ;;
+    -n|--noskim)  NOSKIM=1 ;;
     -c|--clean)   CLEAN=1 ;;
     -C|--Clean)   CLEAN=2 ;;
     -h|--help)    usage; exit 0 ;;
@@ -187,6 +191,7 @@ for a in "$@"; do
     *)            DOCS+=("${a%.tex}") ;;
   esac
 done
+[ "${LTX_NOSKIM:-0}" != 0 ] && NOSKIM=1
 
 if [ ${#DOCS[@]} -eq 0 ]; then usage; exit 2; fi
 
@@ -442,22 +447,27 @@ lm_engine_opts() { # lm_engine_opts <base> [engine]
   esac
 }
 
-# True when the .log still asks for another engine pass. grep -a: XeLaTeX
-# logs can contain binary/UTF-8 (fontspec, CJK) that would hide the hint.
+# True when the last engine pass's .log still asks for another run.
+# grep -a: XeLaTeX logs can contain UTF-8/binary. Do not match the
+# rerunfilecheck *package* (always loaded by hyperref) or its "has not
+# changed" info lines — those are not a request to rerun.
 log_needs_rerun() {
   local b="$1" log
   log=$(aux "$b" log)
   [ -f "$log" ] || log="$b.log"
   [ -f "$log" ] || return 1
   grep -aiqE \
-    'Rerun to get|Label\(s\) may have changed|Citation\(s\) may have changed|Please \(re\)?run |rerunfilecheck' \
+    'Rerun to get|Label\(s\) may have changed|Citation\(s\) may have changed|Please \(re\)?run |rerunfilecheck Warning' \
     "$log" 2>/dev/null
 }
 
-# After latexmk "succeeds", Xe/Lua may still need extra passes the fdb missed.
+# After latexmk "succeeds", Xe/Lua may still need extra passes if latexmk
+# missed a rerun hint in a binary log. Skip when latexmk already decided
+# there was nothing to do (the previous log is not a new request).
 finish_engine_passes() {
   local b="$1" engine="$2" extra=0
   case "$engine" in xelatex|lualatex) ;; *) return 0 ;; esac
+  printf '%s' "${COMPILE_OUT:-}" | grep -q "Latexmk: Nothing to do for" && return 0
   while [ "$extra" -lt 3 ] && log_needs_rerun "$b"; do
     extra=$((extra + 1))
     echo "${D}→ extra $engine pass $extra for $b.tex (log still asks for a rerun)${X}"
@@ -978,8 +988,11 @@ done
 echo "${B}==================================================${X}"
 
 # View the PDF(s) the user asked for (not auto-discovered xr partners).
-for b in "${DOCS[@]}"; do
-  skim_view_pdf "${b%.tex}.pdf"
-done
+# --noskim: editor already has the PDF open; raising Skim would steal focus.
+if [ "$NOSKIM" -eq 0 ]; then
+  for b in "${DOCS[@]}"; do
+    skim_view_pdf "${b%.tex}.pdf"
+  done
+fi
 
 exit 0

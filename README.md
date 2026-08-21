@@ -28,7 +28,8 @@ summarizes the warnings that actually matter. It wraps
   detects a change — not a forced full rebuild every time.
 - **Skim integration (macOS).** On success, opens the PDF you asked for in Skim,
   or reloads it if already open, and brings that window to the front on the
-  same Space as the terminal that ran `ltx`.
+  same Space as the terminal that ran `ltx`. `ltx --noskim` (or `LTX_NOSKIM=1`)
+  skips that raise — VS Code on-save uses it so the editor keeps focus.
 - **Tidy `build/` folder.** Aux/log/fdb/fls (and ltx caches) go in a shared
   `build/` subfolder for every `.tex` in the project. The PDF and SyncTeX file
   stay next to the `.tex` (Skim ↔ Emacs line sync unchanged). Override with
