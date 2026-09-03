@@ -192,6 +192,16 @@ for a in "$@"; do
   esac
 done
 [ "${LTX_NOSKIM:-0}" != 0 ] && NOSKIM=1
+# An agent's shell (Claude Code sets CLAUDECODE) is usually NOT on the Space
+# Gary is looking at, and skim_view_pdf's raise would slide his Space away.
+# Suppress the raise and hand delivery to the quiet path instead: write
+# ~/.skim-pending for the Hammerspoon watcher (gk-mac-setup), which opens the
+# PDF on the writing Space when Gary is there. No Hammerspoon → keep raising.
+AGENT_QUIET=0
+if [ "$NOSKIM" -eq 0 ] && [ -n "${CLAUDECODE:-}" ] && pgrep -xq Hammerspoon 2>/dev/null; then
+  NOSKIM=1
+  AGENT_QUIET=1
+fi
 
 if [ ${#DOCS[@]} -eq 0 ]; then usage; exit 2; fi
 
@@ -988,6 +998,16 @@ done
 echo "${B}==================================================${X}"
 
 # View the PDF(s) the user asked for (not auto-discovered xr partners).
+# Agent build: deliver via the pending file instead of raising (see above).
+if [ "$AGENT_QUIET" -eq 1 ]; then
+  for b in "${DOCS[@]}"; do
+    agpdf="${b%.tex}.pdf"
+    if [ -f "$agpdf" ]; then
+      ( cd "$(dirname "$agpdf")" && echo "$PWD/$(basename "$agpdf")" > "$HOME/.skim-pending" )
+    fi
+  done
+fi
+
 # --noskim: editor already has the PDF open; raising Skim would steal focus.
 if [ "$NOSKIM" -eq 0 ]; then
   for b in "${DOCS[@]}"; do
