@@ -10,7 +10,10 @@
 #   * runs biber OR bibtex automatically, only when actually needed;
 #   * handles `xr` cross-document references (\externaldocument): it finds the
 #     other files, compiles the whole set, and re-runs until the cross-document
-#     references stop changing — again, the minimum needed. The search follows
+#     references stop changing — again, the minimum needed. Any number of
+#     optional arguments is allowed (xr-hyper's \externaldocument[][nocite]{f}
+#     went undetected until 2026-09-30, so the partner was never built). The
+#     search follows
 #     \include / \input too, so an \externaldocument hidden in an included file
 #     (a split-up document) is still found;
 #   * STOPS at the first real LaTeX/biber error, shows you that error, and does
@@ -230,7 +233,7 @@ xr_targets_of() {
   body=$(grep -vE '^[[:space:]]*%' "$f" 2>/dev/null)
   # \externaldocument targets declared in this file
   printf '%s\n' "$body" \
-    | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+    | grep -oE '\\externaldocument(\[[^]]*\])*\{[^}]*\}' \
     | sed -E 's/.*\{([^}]*)\}/\1/'
   # children pulled in via \include{...}, \input{...}, or "\input file"
   children=$( { printf '%s\n' "$body" | grep -oE '\\(include|input)[[:space:]]*\{[^}]*\}' | sed -E 's/.*\{([^}]*)\}/\1/';
@@ -558,7 +561,7 @@ xr_partners_of() {
   local b="$1"
   [ -f "$b.tex" ] || return 0
   grep -vE '^[[:space:]]*%' "$b.tex" 2>/dev/null \
-    | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+    | grep -oE '\\externaldocument(\[[^]]*\])*\{[^}]*\}' \
     | sed -E 's/.*\{([^}]*)\}/\1/'
 }
 
@@ -880,7 +883,7 @@ for b in "${ALLDOCS[@]}"; do
         [ -n "$bk" ] && biblabels+=("$bk")
       done < <(_biblabels_from_aux "$eaux")
     done < <(grep -vE '^[[:space:]]*%' "$b.tex" 2>/dev/null \
-             | grep -oE '\\externaldocument(\[[^]]*\])?\{[^}]*\}' \
+             | grep -oE '\\externaldocument(\[[^]]*\])*\{[^}]*\}' \
              | sed -E 's/.*\{([^}]*)\}/\1/')
   fi
   while IFS= read -r line; do
