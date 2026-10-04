@@ -599,9 +599,27 @@ report_error() {
   [ -f "$log" ] || log="$b.log"
   [ -f "$blg" ] || blg="$b.blg"
   engine=$(detect_engine "$b")
+  # A helper latexmk could not start is not an error in the .tex: the .log
+  # holds no error and the PDF may have compiled. Seen 2026-10-03 with biber —
+  # TeX Live 2022's biber is an Intel-only binary, and a Mac on macOS 27 had
+  # no Rosetta — where the report showed three biblatex Info lines and nothing else.
+  local bad
+  bad=$(printf '%s\n' "${COMPILE_OUT:-}" | grep -aoE '[^ ]+: Bad CPU type in executable' | head -1)
   echo
-  echo "${R}${B}✗ Build stopped — error in $b.tex${X} ${D}($engine)${X}"
-  echo "${R}--------------------------------------------------------------------${X}"
+  if [ -n "$bad" ]; then
+    echo "${R}${B}✗ Build stopped — ${bad%%:*} cannot run on this Mac${X} ${D}(not an error in $b.tex)${X}"
+    echo "${R}--------------------------------------------------------------------${X}"
+    echo "  It is an Intel-only binary and this Mac has no Rosetta."
+    echo "${Y}  Fix: softwareupdate --install-rosetta --agree-to-license${X}  ${D}(or a current MacTeX: brew upgrade --cask mactex)${X}"
+    shown=1
+  else
+    echo "${R}${B}✗ Build stopped — error in $b.tex${X} ${D}($engine)${X}"
+    echo "${R}--------------------------------------------------------------------${X}"
+    if printf '%s\n' "${COMPILE_OUT:-}" | grep -aq 'Could not open biber log file'; then
+      echo "  biber did not run (latexmk could not open its log) — check: biber --version"
+      shown=1
+    fi
+  fi
   if [ -f "$log" ]; then
     # -file-line-error lines: file.tex:12:, file.sty:40:, etc.  (-a: binary-safe logs)
     n=$(grep -anE '^(!|[^[:space:]]+\.(tex|sty|cls|clo|ldf|def):[0-9]+:)' "$log" 2>/dev/null \
@@ -616,7 +634,9 @@ report_error() {
     if [ "$shown" -eq 0 ]; then
       grep -aE '^(! |Package .* Error:|==> Fatal error|Emergency stop|! LaTeX Error)' "$log" 2>/dev/null \
         | head -12 | sed 's/^/  /'
-      [ "$(grep -acE '^(! |Package .* Error:|==> Fatal error|Emergency stop|! LaTeX Error)' "$log" 2>/dev/null || echo 0)" -gt 0 ] && shown=1
+      # (grep -c prints 0 AND exits 1 on no match, so an `|| echo 0` here
+      # produced "0\n0" and "[: integer expression expected", 2026-10-03)
+      grep -aqE '^(! |Package .* Error:|==> Fatal error|Emergency stop|! LaTeX Error)' "$log" 2>/dev/null && shown=1
     fi
     if [ "$shown" -eq 0 ]; then
       strings "$log" 2>/dev/null \
