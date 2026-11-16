@@ -256,6 +256,10 @@ while [ ${#QUEUE[@]} -gt 0 ]; do
   while IFS= read -r dep; do
     dep="${dep%.tex}"
     [ -n "$dep" ] || continue
+    # The name is a coauthor's to write, and it becomes an argument of
+    # latexmk: one that begins with a dash would be read as an option, and
+    # -pdflatex=CMD runs CMD (security review, 2026-11-16).
+    case "$dep" in -*) echo "ltx: \\externaldocument target '$dep' ignored: a name may not begin with a dash" >&2; continue ;; esac
     contains "$dep" "${ALLDOCS[@]}" || QUEUE+=("$dep")
   done <<EOF
 $(xr_targets_of "$d")
