@@ -14,7 +14,7 @@ MARKER_BEGIN="# >>> unix-tricks latexmkrc >>>"
 MARKER_END="# <<< unix-tricks latexmkrc <<<"
 
 if [ ! -f "$SRC" ]; then
-  echo "install.sh: $SRC not found (run from the unix-tricks repo)." >&2
+  echo "install.sh: $SRC not found (run from the ltx repository)." >&2
   exit 1
 fi
 

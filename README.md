@@ -1,7 +1,6 @@
-# unix-tricks
-mac unix tricks and other fixes
+# ltx — a smart LaTeX build wrapper
 
-## `ltx` — smart LaTeX build wrapper
+Repository: `https://github.com/garyking-lab/ltx.git` (public, MIT licence).
 
 A single command that compiles a LaTeX document correctly and quietly, then
 summarizes the warnings that actually matter. It wraps
@@ -41,14 +40,14 @@ summarizes the warnings that actually matter. It wraps
   retries, so leftover aux is not reported as a source error. A real `.tex`
   error is shown after that one retry.
 
-### Requirements
+## Requirements
 
 - A TeX distribution providing `latexmk`, `pdflatex`, and `biber`/`bibtex`
   (e.g. MacTeX / TeX Live; the script adds `/Library/TeX/texbin` to `PATH`).
 - `perl` (ships with macOS) — used to locate offending `.bib` entries.
 - [Skim](https://skim-app.sourceforge.io/) (optional, macOS) — for automatic PDF viewing after a successful build.
 
-### Usage
+## Usage
 
 ```sh
 ltx file        # build file.tex (the .tex is optional); also builds any
@@ -59,11 +58,11 @@ ltx -C file     # clean everything including the PDF, then stop
 ltx -h          # help
 ```
 
-### Install
-
-From the repo directory:
+## Install
 
 ```sh
+git clone https://github.com/garyking-lab/ltx.git
+cd ltx
 ./install.sh
 ```
 
